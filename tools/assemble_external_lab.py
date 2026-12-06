@@ -46,7 +46,7 @@ def append_gpt_partition(layout,name,type_guid,guid,offset,byte_count):
     )
 
     mbr=bytearray(layout["mbr"])
-    require(mbr[510:512]==b"\\x55\\xaa" and mbr[450]==0xEE,
+    require(mbr[510:512]==b"\x55\xaa" and mbr[450]==0xEE,
             "Invalid protective MBR before partition append.")
     struct.pack_into("<I",mbr,458,min(backup_lba,0xFFFFFFFF))
     return {
