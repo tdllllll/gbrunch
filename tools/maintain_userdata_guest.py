@@ -1,179 +1,597 @@
 #!/usr/bin/env python3
-"""Offline userdata inspection/relocation, only inside the isolated tool VM.
+"""Inspect or maintain userdata only inside the isolated local tool VM.
 
-Original filesystem and all other partition extents are never written. Apply
-copies userdata into unused tail space, checks/resizes the copy, then commits
-GPT. Original GPT backups stay on the separate local work disk.
+The source userdata region is retained. Expansion copies into unused tail space,
+checks and resizes the copy, then commits GPT. Reset formats a fresh filesystem
+in that same unused region. Original GPT records are saved on the separate work
+disk before any partition-table write.
 """
-import contextlib,fcntl,hashlib,json,os,pathlib,stat,struct,subprocess,uuid,zlib
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import struct
+import subprocess
+import uuid
+import zlib
+
 from inspect_recovery import gpt
-DISK=pathlib.Path('/dev/vdb');WORK=pathlib.Path('/work')
-USER_GUID='45c696f1-184d-4cc9-8cd9-ac0c710a35e6'
-EXTRA={'GBRUNCH':'4ab7c001-7400-4bab-b412-43cbd52b9fb1','GBVENDOR':'4ab7c002-7400-4bab-b412-43cbd52b9fb1','GBLOG':'4ab7c003-7400-4bab-b412-43cbd52b9fb1'}
+
+DISK = pathlib.Path("/dev/vdb")
+WORK = pathlib.Path("/work")
+USER_GUID = "45c696f1-184d-4cc9-8cd9-ac0c710a35e6"
+EXTRA_GUIDS = {
+    "GBRUNCH": "4ab7c001-7400-4bab-b412-43cbd52b9fb1",
+    "GBVENDOR": "4ab7c002-7400-4bab-b412-43cbd52b9fb1",
+    "GBLOG": "4ab7c003-7400-4bab-b412-43cbd52b9fb1",
+}
+TARGET_BYTES = 64 << 30
+ORIGINAL_USERDATA = (14598275072, 4336885760)
+COPY_CHUNK = 4 << 20
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def write_all(stream, data, description):
+    view = memoryview(data)
+    written = 0
+    while view:
+        count = stream.write(view)
+        require(count is not None and count > 0, f"Short write while writing {description}.")
+        written += count
+        view = view[count:]
+    return written
+
+
+def sha256_region(path, offset, length):
+    hasher = hashlib.sha256()
+    with pathlib.Path(path).open("rb", buffering=0) as stream:
+        stream.seek(offset)
+        remaining = length
+        while remaining:
+            block = stream.read(min(COPY_CHUNK, remaining))
+            require(block, "Short read while hashing userdata region.")
+            hasher.update(block)
+            remaining -= len(block)
+    return hasher.hexdigest()
+
+
+def disk_capacity():
+    size_path = pathlib.Path("/sys/class/block/vdb/size")
+    require(size_path.is_file(), "The isolated source disk /dev/vdb is missing.")
+    sectors = int(size_path.read_text().strip())
+    require(sectors > 0, "The isolated source disk has invalid capacity.")
+    return sectors * 512
+
 
 def layout(disk):
-    with disk.open('rb') as f:
-        parts=gpt(f);f.seek(0);mbr=f.read(512);header=f.read(512)
-        tlba,count,esz=struct.unpack_from('<QII',header,72)
-        assert tlba==2 and count==128 and esz==128
-        f.seek(tlba*512);table=f.read(count*esz)
-        backup_lba=struct.unpack_from('<Q',header,32)[0]
-        f.seek(backup_lba*512);backup=f.read(512)
-    assert mbr[510:512]==b'\x55\xaa' and mbr[450]==0xee
-    by={p['name']:p for p in parts};assert len(by)==len(parts)
-    u=by['userdata'];assert u['guid']==USER_GUID and u['index']==1
-    assert u['bytes']>=4336885760
-    for name,guid in EXTRA.items():assert by[name]['guid']==guid
-    assert by['GBRUNCH']['bytes']==67108864 and by['GBLOG']['bytes']==268435456
-    intervals=sorted((p['offset'],p['offset']+p['bytes']) for p in parts)
-    assert all(a[1]<=b[0] for a,b in zip(intervals,intervals[1:]))
-    return parts,u,mbr,header,table,backup
+    """Validate both GPT copies and the GBRUNCH-specific partition profile."""
+    with pathlib.Path(disk).open("rb", buffering=0) as stream:
+        parts = gpt(stream)
+        stream.seek(0)
+        mbr = stream.read(512)
+        header = stream.read(512)
+        require(len(mbr) == 512 and len(header) == 512,
+                "Truncated MBR or primary GPT header.")
 
-def superblock(disk,offset):
-    with disk.open('rb') as f:f.seek(offset+1024);b=f.read(1024)
-    assert struct.unpack_from('<H',b,56)[0]==0xef53,'userdata is not ext4'
-    size=1024<<struct.unpack_from('<I',b,24)[0]
-    blocks=struct.unpack_from('<I',b,4)[0];free=struct.unpack_from('<I',b,12)[0]
-    if struct.unpack_from('<I',b,96)[0]&0x80:
-        blocks+=struct.unpack_from('<I',b,0x150)[0]<<32;free+=struct.unpack_from('<I',b,0x158)[0]<<32
-    return {'block_size':size,'filesystem_bytes':blocks*size,'free_bytes':free*size,
-            'inode_count':struct.unpack_from('<I',b,0)[0],'free_inodes':struct.unpack_from('<I',b,16)[0],
-            'filesystem_uuid':str(uuid.UUID(bytes=b[104:120]))}
+        table_lba, entry_count, entry_size = struct.unpack_from("<QII", header, 72)
+        require(
+            table_lba == 2 and entry_count == 128 and entry_size == 128,
+            "Unsupported userdata GPT geometry.",
+        )
+        table_bytes = entry_count * entry_size
+        stream.seek(table_lba * 512)
+        table = stream.read(table_bytes)
+        require(len(table) == table_bytes, "Truncated primary GPT entry array.")
+
+        backup_lba = struct.unpack_from("<Q", header, 32)[0]
+        stream.seek(backup_lba * 512)
+        backup_header = stream.read(512)
+        require(len(backup_header) == 512, "Truncated backup GPT header.")
+
+        backup_table_lba, backup_count, backup_entry_size = struct.unpack_from(
+            "<QII", backup_header, 72
+        )
+        require(
+            (backup_count, backup_entry_size) == (entry_count, entry_size),
+            "Primary and backup GPT geometry differ.",
+        )
+        stream.seek(backup_table_lba * 512)
+        backup_table = stream.read(table_bytes)
+        require(
+            len(backup_table) == table_bytes and backup_table == table,
+            "Primary and backup GPT entry arrays differ.",
+        )
+
+    require(mbr[510:512] == b"\x55\xaa", "Invalid protective MBR signature.")
+    require(mbr[450] == 0xEE, "The disk is missing its protective GPT MBR entry.")
+
+    by_name = {part["name"]: part for part in parts}
+    require(len(by_name) == len(parts), "Duplicate GPT partition names.")
+    require(
+        {"userdata", *EXTRA_GUIDS}.issubset(by_name),
+        "The disk is missing a required GBRUNCH partition.",
+    )
+
+    userdata = by_name["userdata"]
+    require(
+        userdata["guid"] == USER_GUID and userdata["index"] == 1,
+        "Unexpected userdata partition identity.",
+    )
+    require(
+        userdata["bytes"] >= ORIGINAL_USERDATA[1],
+        "The existing userdata partition is smaller than the validated source geometry.",
+    )
+
+    for name, expected_guid in EXTRA_GUIDS.items():
+        require(
+            by_name[name]["guid"] == expected_guid,
+            f"Unexpected {name} partition GUID.",
+        )
+
+    require(
+        by_name["GBRUNCH"]["bytes"] == 64 << 20
+        and by_name["GBLOG"]["bytes"] == 256 << 20,
+        "Unexpected GBRUNCH or GBLOG partition size.",
+    )
+
+    intervals = sorted(
+        (part["offset"], part["offset"] + part["bytes"]) for part in parts
+    )
+    require(
+        all(left[1] <= right[0] for left, right in zip(intervals, intervals[1:])),
+        "GPT partitions overlap.",
+    )
+
+    return parts, userdata, mbr, header, table, backup_header
+
+
+def superblock(disk, offset):
+    with pathlib.Path(disk).open("rb", buffering=0) as stream:
+        stream.seek(offset + 1024)
+        data = stream.read(1024)
+
+    require(len(data) == 1024, "Truncated ext4 userdata superblock.")
+    require(struct.unpack_from("<H", data, 56)[0] == 0xEF53, "Userdata is not ext4.")
+
+    log_block_size = struct.unpack_from("<I", data, 24)[0]
+    require(log_block_size <= 6, "Unsupported ext4 block size.")
+    block_size = 1024 << log_block_size
+
+    block_count = struct.unpack_from("<I", data, 4)[0]
+    free_blocks = struct.unpack_from("<I", data, 12)[0]
+    if struct.unpack_from("<I", data, 96)[0] & 0x80:
+        block_count += struct.unpack_from("<I", data, 0x150)[0] << 32
+        free_blocks += struct.unpack_from("<I", data, 0x158)[0] << 32
+
+    return {
+        "block_size": block_size,
+        "filesystem_bytes": block_count * block_size,
+        "free_bytes": free_blocks * block_size,
+        "inode_count": struct.unpack_from("<I", data, 0)[0],
+        "free_inodes": struct.unpack_from("<I", data, 16)[0],
+        "filesystem_uuid": str(uuid.UUID(bytes=data[104:120])),
+    }
+
 
 @contextlib.contextmanager
-def loop(offset,size,readonly):
-    control=os.open('/dev/loop-control',os.O_RDWR)
-    try:number=fcntl.ioctl(control,0x4c82)
-    finally:os.close(control)
-    node=pathlib.Path('/dev/loop'+str(number))
-    if not node.exists():os.mknod(node,stat.S_IFBLK|0o600,os.makedev(7,number))
-    src=os.open(DISK,os.O_RDONLY if readonly else os.O_RDWR);fd=os.open(node,os.O_RDWR)
-    attached=False
+def loop(offset, size, readonly):
+    require(offset >= 0 and size > 0, "Invalid loop-device range.")
+    control = os.open("/dev/loop-control", os.O_RDWR)
     try:
-        fcntl.ioctl(fd,0x4c00,src);attached=True
-        info=struct.pack('=QQQQQIIII64s64s32sQQ',0,0,0,offset,size,number,0,0,1 if readonly else 0,
-                         str(DISK).encode().ljust(64,b'\0'),bytes(64),bytes(32),0,0)
-        fcntl.ioctl(fd,0x4c04,info)
+        number = fcntl.ioctl(control, 0x4C82)
+    finally:
+        os.close(control)
+
+    require(number >= 0, "Unable to allocate a loop device.")
+    node = pathlib.Path(f"/dev/loop{number}")
+    if not node.exists():
+        os.mknod(node, stat.S_IFBLK | 0o600, os.makedev(7, number))
+    require(node.exists(), "Allocated loop device node is missing.")
+
+    source_fd = os.open(DISK, os.O_RDONLY if readonly else os.O_RDWR)
+    loop_fd = os.open(node, os.O_RDWR)
+    attached = False
+    try:
+        fcntl.ioctl(loop_fd, 0x4C00, source_fd)
+        attached = True
+        info = struct.pack(
+            "=QQQQQIIII64s64s32sQQ",
+            0, 0, 0, offset, size, number, 0, 0, 1 if readonly else 0,
+            str(DISK).encode().ljust(64, b"\0"), bytes(64), bytes(32), 0, 0,
+        )
+        fcntl.ioctl(loop_fd, 0x4C04, info)
         yield node
     finally:
-        if attached:fcntl.ioctl(fd,0x4c01)
-        os.close(fd);os.close(src)
+        if attached:
+            fcntl.ioctl(loop_fd, 0x4C01)
+        os.close(loop_fd)
+        os.close(source_fd)
 
-def command(name,*args,allowed=(0,)):
-    with (WORK/(name+'.txt')).open('wb') as out:
-        p=subprocess.run([str(a) for a in args],stdout=out,stderr=subprocess.STDOUT)
-    assert p.returncode in allowed,(name,p.returncode)
-    return p.returncode
 
-def save(name,value):
-    (WORK/name).write_text(json.dumps(value,indent=2)+'\n');os.sync()
+def command(name, *args, allowed=(0,)):
+    with (WORK / (name + ".txt")).open("wb") as output:
+        result = subprocess.run(
+            [str(arg) for arg in args],
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    require(
+        result.returncode in allowed,
+        f"{name} returned unexpected exit status {result.returncode}.",
+    )
+    return result.returncode
 
-def plan_target(parts,header,backup,capacity):
-    target_size=64<<30
-    old_start=struct.unpack_from('<Q',backup,72)[0]*512
-    old_end=struct.unpack_from('<Q',header,32)[0]*512+512
-    start=(max(p['offset']+p['bytes'] for p in parts)+1048575)//1048576*1048576
-    if start<old_end and start+target_size>old_start:start=(old_end+1048575)//1048576*1048576
-    last=capacity//512-1
-    assert start+target_size<=(last-32)*512,'Not enough unused tail space'
-    assert start+target_size<=old_start or start>=old_end
-    return start,target_size,last
+
+def save(name, value):
+    (WORK / name).write_text(json.dumps(value, indent=2) + "\n")
+    os.sync()
+
+
+def plan_target(parts, header, backup_header, capacity):
+    require(capacity % 512 == 0, "Disk capacity is not sector-aligned.")
+    target_size = TARGET_BYTES
+    backup_table_lba = struct.unpack_from("<Q", backup_header, 72)[0]
+    old_backup_array_start = backup_table_lba * 512
+    old_backup_header_end = (
+        struct.unpack_from("<Q", header, 32)[0] + 1
+    ) * 512
+
+    last_existing_partition = max(
+        (part["offset"] + part["bytes"] for part in parts),
+        default=0,
+    )
+    start = (last_existing_partition + (1 << 20) - 1) // (1 << 20) * (1 << 20)
+
+    if start < old_backup_header_end and start + target_size > old_backup_array_start:
+        start = (old_backup_header_end + (1 << 20) - 1) // (1 << 20) * (1 << 20)
+
+    last_lba = capacity // 512 - 1
+    require(
+        start + target_size <= (last_lba - 32) * 512,
+        "Not enough unused tail space for 64GiB userdata.",
+    )
+    require(
+        start + target_size <= old_backup_array_start or start >= old_backup_header_end,
+        "Planned userdata region overlaps the current backup GPT.",
+    )
+    return start, target_size, last_lba
+
+
+def validate_request():
+    command_line = pathlib.Path("/proc/cmdline").read_text()
+    require(
+        "gbrunch.userdata_vm=1" in command_line,
+        "This program must run inside the isolated userdata VM.",
+    )
+    marker = WORK / "GBRUNCH-USERDATA-MARKER.txt"
+    require(
+        marker.read_text() == "GBRUNCH isolated userdata maintenance\n",
+        "Invalid userdata maintenance work-disk marker.",
+    )
+
+    request = json.loads((WORK / "request.json").read_text())
+    require(
+        request.get("action") in {"inspect", "diagnose", "expand", "reset"},
+        "Unsupported userdata maintenance action.",
+    )
+    require(request.get("gib") == 64, "Only the validated 64GiB target is supported.")
+    if request["action"] == "diagnose":
+        require(
+            "gbrunch.userdata_overlay=1" in command_line,
+            "Diagnostic journal replay requires the isolated qcow2 overlay mode.",
+        )
+    return request
+
+
+def inspect_userdata(parts, userdata, capacity):
+    before = superblock(DISK, userdata["offset"])
+    require(
+        before["filesystem_bytes"] <= userdata["bytes"],
+        "Userdata filesystem extends beyond its GPT partition.",
+    )
+    return {
+        "disk_bytes": capacity,
+        "userdata_partition": userdata,
+        "before": before,
+        "original_region_retained": True,
+        "phase": "inspection",
+    }
+
+
+def diagnose_overlay(report, userdata):
+    # The source block device is read-only at the QEMU block layer. Writable
+    # loop access is redirected to the disposable overlay attached to /dev/vdb.
+    with loop(userdata["offset"], userdata["bytes"], False) as node:
+        report["journal_replay_exit"] = command(
+            "journal-replay", "/bin/e2fsck", "-p", "-E", "journal_only",
+            node, allowed=(0, 1, 4, 8, 12),
+        )
+        save("report.json", report)
+        command("filesystem-after-replay", "/bin/dumpe2fs", "-h", node)
+        report["after_replay"] = superblock(DISK, userdata["offset"])
+        report["replayed_fsck_exit"] = command(
+            "fsck-after-replay", "/bin/e2fsck", "-f", "-n", node,
+            allowed=(0, 4, 8, 12),
+        )
+        for kind in ("user", "group", "project"):
+            command(
+                "replayed-quota-" + kind,
+                "/bin/debugfs", "-R", "list_quota " + kind, node,
+                allowed=(0, 1),
+            )
+        directories = (
+            ("root", "/"),
+            ("dalvik-cache", "/dalvik-cache/x86_64"),
+            ("settings", "/user_de/0/com.android.providers.settings"),
+        )
+        for name, directory in directories:
+            command(
+                "replayed-directory-" + name,
+                "/bin/debugfs", "-R", "ls -l " + directory, node,
+                allowed=(0, 1),
+            )
+
+    report["phase"] = "overlay diagnosis complete"
+    save("report.json", report)
+
+
+def verify_original_geometry(userdata):
+    require(
+        (userdata["offset"], userdata["bytes"]) == ORIGINAL_USERDATA,
+        "Already relocated or unsupported userdata geometry.",
+    )
+
+
+def copy_userdata_to_tail(userdata, start):
+    source_hash = hashlib.sha256()
+    with DISK.open("r+b", buffering=0) as disk:
+        for position in range(0, userdata["bytes"], COPY_CHUNK):
+            length = min(COPY_CHUNK, userdata["bytes"] - position)
+            disk.seek(userdata["offset"] + position)
+            block = disk.read(length)
+            require(len(block) == length, "Short read from original userdata.")
+            source_hash.update(block)
+
+            disk.seek(start + position)
+            write_all(disk, block, "new userdata copy")
+
+        os.fsync(disk.fileno())
+
+        target_hash = hashlib.sha256()
+        disk.seek(start)
+        remaining = userdata["bytes"]
+        while remaining:
+            block = disk.read(min(COPY_CHUNK, remaining))
+            require(block, "Short read while verifying userdata copy.")
+            target_hash.update(block)
+            remaining -= len(block)
+
+    require(
+        target_hash.digest() == source_hash.digest(),
+        "Userdata copy readback hash mismatch; GPT remains unchanged.",
+    )
+    return source_hash.hexdigest()
+
+
+def format_fresh_userdata(start, target_size, filesystem_uuid):
+    features = (
+        "none,has_journal,ext_attr,dir_index,filetype,extent,casefold,sparse_super,"
+        "large_file,huge_file,uninit_bg,dir_nlink,extra_isize,quota,project,verity"
+    )
+    with loop(start, target_size, False) as node:
+        command(
+            "format-fresh", "/bin/mke2fs", "-F", "-t", "ext4", "-b", "4096",
+            "-I", "512", "-i", "16384", "-m", "0", "-O", features,
+            "-E", "encoding=utf8-12.1,lazy_itable_init=0,lazy_journal_init=0,nodiscard",
+            "-J", "size=64", "-U", filesystem_uuid, "-M", "/data", node,
+        )
+        command("fsck-fresh", "/bin/e2fsck", "-f", "-n", node)
+        command("filesystem-after", "/bin/dumpe2fs", "-h", node)
+        for kind in ("user", "group", "project"):
+            command(
+                "fresh-quota-" + kind,
+                "/bin/debugfs", "-R", "list_quota " + kind, node,
+                allowed=(0, 1),
+            )
+
+
+def resize_copied_userdata(start, target_size):
+    with loop(start, target_size, False) as node:
+        command("fsck-copy", "/bin/e2fsck", "-p", "-f", node, allowed=(0, 1))
+        command("resize", "/bin/resize2fs", node)
+        command("fsck-expanded", "/bin/e2fsck", "-f", "-n", node)
+        command("filesystem-after", "/bin/dumpe2fs", "-h", node)
+
+
+def build_userdata_gpt(parts, userdata, mbr, header, table, last_lba, start, target_size):
+    table_sectors = len(table) // 512
+    require(table_sectors > 0 and len(table) % 512 == 0,
+            "Invalid primary GPT entry-array length.")
+
+    new_table = bytearray(table)
+    entry_offset = (userdata["index"] - 1) * 128
+    new_entry = bytearray(new_table[entry_offset:entry_offset + 128])
+    require(len(new_entry) == 128, "Truncated userdata GPT entry.")
+    struct.pack_into(
+        "<QQ", new_entry, 32, start // 512, (start + target_size) // 512 - 1
+    )
+    new_table[entry_offset:entry_offset + 128] = new_entry
+
+    for part in parts:
+        if part["name"] == "userdata":
+            continue
+        offset = (part["index"] - 1) * 128
+        require(
+            table[offset:offset + 128] == new_table[offset:offset + 128],
+            f"Non-userdata GPT entry unexpectedly changed: {part['name']}.",
+        )
+
+    new_header = bytearray(header)
+    struct.pack_into("<Q", new_header, 32, last_lba)
+    struct.pack_into("<Q", new_header, 48, last_lba - table_sectors - 1)
+    struct.pack_into("<I", new_header, 88, zlib.crc32(new_table))
+    struct.pack_into("<I", new_header, 16, 0)
+    struct.pack_into("<I", new_header, 16, zlib.crc32(new_header[:92]))
+
+    backup_header = bytearray(new_header)
+    struct.pack_into("<QQ", backup_header, 24, last_lba, 1)
+    struct.pack_into("<Q", backup_header, 72, last_lba - table_sectors)
+    struct.pack_into("<I", backup_header, 16, 0)
+    struct.pack_into("<I", backup_header, 16, zlib.crc32(backup_header[:92]))
+
+    new_mbr = bytearray(mbr)
+    require(new_mbr[510:512] == b"\x55\xaa" and new_mbr[450] == 0xEE,
+            "Invalid protective MBR before userdata GPT update.")
+    struct.pack_into("<I", new_mbr, 458, min(last_lba, 0xFFFFFFFF))
+    return new_table, new_header, backup_header, new_mbr, table_sectors
+
+
+def commit_gpt(disk_path, new_table, new_header, backup_header, new_mbr,
+               last_lba, table_sectors):
+    backup_table_offset = (last_lba - table_sectors) * 512
+    backup_header_offset = last_lba * 512
+    primary_writes = ((1024, new_table), (512, new_header), (0, new_mbr))
+
+    with pathlib.Path(disk_path).open("r+b", buffering=0) as disk:
+        # Commit the backup copy first. Do not touch the primary GPT unless
+        # both backup writes have been fully written and read back.
+        disk.seek(backup_table_offset)
+        write_all(disk, new_table, "backup GPT entry array")
+        disk.seek(backup_header_offset)
+        write_all(disk, backup_header, "backup GPT header")
+        os.fsync(disk.fileno())
+
+        disk.seek(backup_table_offset)
+        require(disk.read(len(new_table)) == new_table,
+                "Backup GPT entry-array readback mismatch.")
+        disk.seek(backup_header_offset)
+        require(disk.read(len(backup_header)) == backup_header,
+                "Backup GPT header readback mismatch.")
+
+        for offset, data in primary_writes:
+            disk.seek(offset)
+            write_all(disk, data, "primary GPT metadata")
+        os.fsync(disk.fileno())
+
+        for offset, data in primary_writes:
+            disk.seek(offset)
+            require(disk.read(len(data)) == data,
+                    f"Primary GPT readback mismatch at byte offset {offset}.")
+
 
 def main():
-    assert 'gbrunch.userdata_vm=1' in pathlib.Path('/proc/cmdline').read_text()
-    assert (WORK/'GBRUNCH-USERDATA-MARKER.txt').read_text()=='GBRUNCH isolated userdata maintenance\n'
-    request=json.loads((WORK/'request.json').read_text());assert request['action'] in ['inspect','diagnose','expand','reset']
-    assert request['gib']==64
-    if request['action']=='diagnose':assert 'gbrunch.userdata_overlay=1' in pathlib.Path('/proc/cmdline').read_text()
-    parts,u,mbr,header,table,backup=layout(DISK)
-    capacity=int(pathlib.Path('/sys/class/block/vdb/size').read_text())*512
-    before=superblock(DISK,u['offset']);assert before['filesystem_bytes']<=u['bytes']
-    report={'action':request['action'],'disk_bytes':capacity,'userdata_partition':u,'before':before,
-            'original_region_retained':True,'phase':'inspection'};save('report.json',report)
-    with loop(u['offset'],u['bytes'],True) as node:
-        command('filesystem-before','/bin/dumpe2fs','-h',node)
-        report['readonly_fsck_exit']=command('fsck-before','/bin/e2fsck','-f','-n',node,allowed=(0,4,8,12))
-        for kind in ['user','group','project']:
-            command('quota-'+kind,'/bin/debugfs','-R','list_quota '+kind,node,allowed=(0,1))
-        command('root-directory','/bin/debugfs','-R','ls -l /',node,allowed=(0,1))
-        command('dalvik-cache','/bin/debugfs','-R','ls -l /dalvik-cache/x86_64',node,allowed=(0,1))
-    if request['action']=='diagnose':
-        # The host exposes a writable local overlay over an explicitly read-only
-        # source device. Only replay committed journal transactions, no repairs.
-        with loop(u['offset'],u['bytes'],False) as node:
-            report['journal_replay_exit']=command('journal-replay','/bin/e2fsck','-p','-E','journal_only',node,allowed=(0,1,4,8,12))
-            save('report.json',report)
-            command('filesystem-after-replay','/bin/dumpe2fs','-h',node)
-            report['after_replay']=superblock(DISK,u['offset'])
-            report['replayed_fsck_exit']=command('fsck-after-replay','/bin/e2fsck','-f','-n',node,allowed=(0,4,8,12))
-            for kind in ['user','group','project']:
-                command('replayed-quota-'+kind,'/bin/debugfs','-R','list_quota '+kind,node,allowed=(0,1))
-            for name, directory in [('root','/'),('dalvik-cache','/dalvik-cache/x86_64'),('settings','/user_de/0/com.android.providers.settings')]:
-                command('replayed-directory-'+name,'/bin/debugfs','-R','ls -l '+directory,node,allowed=(0,1))
-        report['phase']='overlay diagnosis complete';save('report.json',report);return
-    if request['action']=='inspect':
-        report['phase']='inspection complete';save('report.json',report);return
-    assert u['offset']==14598275072 and u['bytes']==4336885760,'Already relocated or unsupported userdata geometry'
-    start,target_size,last=plan_target(parts,header,backup,capacity)
-    table_sectors=len(table)//512
-    # Reject genuinely unrelated I/O faults; repairs are performed on the copy.
-    if request['action']=='expand':assert report['readonly_fsck_exit'] in (0,4)
-    report.update(phase='copying',new_offset=start,new_bytes=target_size);save('report.json',report)
-    for name,b in [('original-mbr.bin',mbr),('original-primary-header.bin',header),('original-table.bin',table),('original-backup-header.bin',backup)]:
-        (WORK/name).write_bytes(b)
-    os.sync()
-    if request['action']=='reset':
-        report['phase']='formatting fresh userdata in unused tail space';save('report.json',report)
-        features='none,has_journal,ext_attr,dir_index,filetype,extent,casefold,sparse_super,large_file,huge_file,uninit_bg,dir_nlink,extra_isize,quota,project,verity'
-        with loop(start,target_size,False) as node:
-            command('format-fresh','/bin/mke2fs','-F','-t','ext4','-b','4096','-I','512','-i','16384','-m','0',
-                    '-O',features,'-E','encoding=utf8-12.1,lazy_itable_init=0,lazy_journal_init=0,nodiscard',
-                    '-J','size=64','-U',before['filesystem_uuid'],'-M','/data',node)
-            command('fsck-fresh','/bin/e2fsck','-f','-n',node)
-            command('filesystem-after','/bin/dumpe2fs','-h',node)
-            for kind in ['user','group','project']:
-                command('fresh-quota-'+kind,'/bin/debugfs','-R','list_quota '+kind,node,allowed=(0,1))
-        report['fresh_userdata']=True
-    else:
-        source_hash=hashlib.sha256()
-        with DISK.open('r+b',buffering=0) as f:
-            for pos in range(0,u['bytes'],4<<20):
-                f.seek(u['offset']+pos);b=f.read(min(4<<20,u['bytes']-pos));assert b
-                source_hash.update(b);f.seek(start+pos)
-                view=memoryview(b)
-                while view:
-                    n=f.write(view);assert n;view=view[n:]
-            os.fsync(f.fileno())
-            target_hash=hashlib.sha256()
-            f.seek(start);left=u['bytes']
-            while left:
-                b=f.read(min(left,4<<20));assert b;target_hash.update(b);left-=len(b)
-            assert target_hash.digest()==source_hash.digest(),'Copy verification failed; GPT unchanged'
-        report['copy_sha256']=source_hash.hexdigest();report['phase']='checking and resizing copy';save('report.json',report)
-        with loop(start,target_size,False) as node:
-            command('fsck-copy','/bin/e2fsck','-p','-f',node,allowed=(0,1))
-            command('resize','/bin/resize2fs',node)
-            command('fsck-expanded','/bin/e2fsck','-f','-n',node)
-            command('filesystem-after','/bin/dumpe2fs','-h',node)
-    after=superblock(DISK,start)
-    assert after['filesystem_bytes']==target_size and after['filesystem_uuid']==before['filesystem_uuid']
-    new_table=bytearray(table);struct.pack_into('<QQ',new_table,(u['index']-1)*128+32,start//512,(start+target_size)//512-1)
-    for p in parts:
-        if p['name']!='userdata':
-            i=(p['index']-1)*128;assert table[i:i+128]==new_table[i:i+128]
-    new_header=bytearray(header);struct.pack_into('<Q',new_header,32,last);struct.pack_into('<Q',new_header,48,last-table_sectors-1)
-    struct.pack_into('<I',new_header,88,zlib.crc32(new_table));struct.pack_into('<I',new_header,16,0);struct.pack_into('<I',new_header,16,zlib.crc32(new_header[:92]))
-    new_backup=bytearray(new_header);struct.pack_into('<QQ',new_backup,24,last,1);struct.pack_into('<Q',new_backup,72,last-table_sectors)
-    struct.pack_into('<I',new_backup,16,0);struct.pack_into('<I',new_backup,16,zlib.crc32(new_backup[:92]))
-    new_mbr=bytearray(mbr);struct.pack_into('<I',new_mbr,458,min(last,0xffffffff))
-    report.update(phase='committing GPT',after=after);save('report.json',report)
-    with DISK.open('r+b',buffering=0) as f:
-        # Backup first: a valid new GPT remains recoverable during primary commit.
-        for offset,b in [((last-table_sectors)*512,new_table),(last*512,new_backup)]:f.seek(offset);assert f.write(b)==len(b)
-        os.fsync(f.fileno())
-        for offset,b in [(1024,new_table),(512,new_header),(0,new_mbr)]:f.seek(offset);assert f.write(b)==len(b)
-        os.fsync(f.fileno())
-    newparts,newu,*_=layout(DISK);assert newu['offset']==start and newu['bytes']==target_size
-    report['phase']='complete';save('report.json',report)
+    request = validate_request()
+    parts, userdata, mbr, header, table, backup_header = layout(DISK)
+    capacity = disk_capacity()
+    before = superblock(DISK, userdata["offset"])
+    require(
+        before["filesystem_bytes"] <= userdata["bytes"],
+        "Userdata filesystem exceeds its current GPT partition.",
+    )
 
-if __name__=='__main__':main()
+    report = inspect_userdata(parts, userdata, capacity)
+    save("report.json", report)
+
+    with loop(userdata["offset"], userdata["bytes"], True) as node:
+        command("filesystem-before", "/bin/dumpe2fs", "-h", node)
+        report["readonly_fsck_exit"] = command(
+            "fsck-before", "/bin/e2fsck", "-f", "-n", node,
+            allowed=(0, 4, 8, 12),
+        )
+        for kind in ("user", "group", "project"):
+            command(
+                "quota-" + kind, "/bin/debugfs", "-R", "list_quota " + kind,
+                node, allowed=(0, 1),
+            )
+        command("root-directory", "/bin/debugfs", "-R", "ls -l /", node, allowed=(0, 1))
+        command(
+            "dalvik-cache", "/bin/debugfs", "-R", "ls -l /dalvik-cache/x86_64",
+            node, allowed=(0, 1),
+        )
+
+    if request["action"] == "diagnose":
+        diagnose_overlay(report, userdata)
+        return
+    if request["action"] == "inspect":
+        report["phase"] = "inspection complete"
+        save("report.json", report)
+        return
+
+    verify_original_geometry(userdata)
+    start, target_size, last_lba = plan_target(parts, header, backup_header, capacity)
+    if request["action"] == "expand":
+        require(
+            report["readonly_fsck_exit"] in (0, 4),
+            "Original userdata failed readonly fsck; expansion refused.",
+        )
+
+    report.update(phase="preparing", new_offset=start, new_bytes=target_size)
+    save("report.json", report)
+
+    for name, data in (
+        ("original-mbr.bin", mbr),
+        ("original-primary-header.bin", header),
+        ("original-table.bin", table),
+        ("original-backup-header.bin", backup_header),
+    ):
+        (WORK / name).write_bytes(data)
+    os.sync()
+
+    if request["action"] == "reset":
+        report["phase"] = "formatting fresh userdata in unused tail space"
+        save("report.json", report)
+        format_fresh_userdata(start, target_size, before["filesystem_uuid"])
+        report["fresh_userdata"] = True
+    else:
+        report["phase"] = "copying original userdata"
+        save("report.json", report)
+        report["copy_sha256"] = copy_userdata_to_tail(userdata, start)
+        report["phase"] = "checking and resizing copied userdata"
+        save("report.json", report)
+        resize_copied_userdata(start, target_size)
+
+    after = superblock(DISK, start)
+    require(
+        after["filesystem_bytes"] == target_size
+        and after["filesystem_uuid"] == before["filesystem_uuid"],
+        "New userdata filesystem size or UUID validation failed.",
+    )
+
+    new_table, new_header, new_backup, new_mbr, table_sectors = build_userdata_gpt(
+        parts, userdata, mbr, header, table, last_lba, start, target_size
+    )
+    report.update(phase="committing GPT", after=after)
+    save("report.json", report)
+
+    commit_gpt(
+        DISK, new_table, new_header, new_backup, new_mbr, last_lba, table_sectors
+    )
+
+    new_parts, new_userdata, *_ = layout(DISK)
+    require(
+        new_userdata["offset"] == start and new_userdata["bytes"] == target_size,
+        "Committed userdata GPT geometry does not match the validated filesystem.",
+    )
+    for old_part in parts:
+        if old_part["name"] == "userdata":
+            continue
+        new_part = next(
+            (part for part in new_parts if part["index"] == old_part["index"]),
+            None,
+        )
+        require(new_part == old_part,
+                f"Non-userdata partition changed during GPT commit: {old_part['name']}.")
+
+    report["phase"] = "complete"
+    save("report.json", report)
+
+
+if __name__ == "__main__":
+    main()
