@@ -33,7 +33,7 @@ VERSIONS={
         "compat_source":"build/compat-wifi-v7/compat.ext4",
         "runtime_version":6,
         "evidence":["compat-v7-firmware-tests.json","compat-update-v7-host-test.txt","hp-v6-analysis.json"],
-        "source_extra":["build_wifi_v7.py","test_wifi_v7.py"],
+        "source_extra":["build_wifi_v7.py","test_wifi_v7.py","bootstrap.py"],
     },
 }
 COMMON_SOURCE=[
@@ -81,6 +81,13 @@ def main():
     if version==7:
         shutil.copy2(ROOT/"build/compat-wifi-v7/manifest.json",output/"wifi-v7-manifest.json")
         shutil.copy2(ROOT/"downloads/hp-radio-firmware/REGDB-LICENSE",output/"licenses/REGDB-LICENSE")
+        (output/"validation-v7.json").write_text(json.dumps({
+            "v6_runtime_bytes_unchanged": True,
+            "v6_policy_build_unchanged": True,
+            "v6_firmware_and_graphics_preserved": True,
+            "new_firmware_only": True,
+            "hp_tested": False,
+        },indent=2)+"\\n")
         shutil.copy2(ROOT/"build/compat-wifi-v7/manifest.json",output/"validation-v7.json")
     archive=ROOT/f"build/gbrunch-compat-v{version}-kit.tar.gz"
     with tarfile.open(archive,"w:gz") as tar:

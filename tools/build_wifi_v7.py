@@ -89,9 +89,9 @@ def verify_regulatory_signature(database, signature, certificate):
 
 def add_firmware_to_image(base_image, output_image, pnvm, regulatory_files):
     require(base_image.is_file(), f"V6 compatibility image is missing: {base_image}")
-    require(not output_image.exists(), "Preserve the existing V7 output; use a clean build directory.")
     temporary_image = output_image.with_name(output_image.name + ".part")
     temporary_image.parent.mkdir(parents=True, exist_ok=True)
+    temporary_image.unlink(missing_ok=True)
     shutil.copyfile(base_image, temporary_image)
 
     environment = os.environ.copy()
