@@ -19,6 +19,8 @@ import tarfile
 import uuid
 import zlib
 
+from dualboot_installer import gpt_payload
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LOCAL_TOOLS = ROOT / "tools/local"
 QEMU_TOOLS = ROOT / "build/qemu11"
@@ -365,35 +367,44 @@ def build_vendor_gpt(mbr, header, table, table_lba, entry_count, entry_size, ima
         None,
     )
     require(slot is not None, "Parent GPT has no free partition entry.")
+    require(entry_size == 128, "Only standard 128-byte GPT entries are supported.")
 
     vendor_start = ((parent_size + MIB - 1) // MIB) * (MIB // SECTOR_SIZE)
-    vendor_end = vendor_start + (image_size + SECTOR_SIZE - 1) // SECTOR_SIZE - 1
-    table_sectors = (len(table) + SECTOR_SIZE - 1) // SECTOR_SIZE
+    vendor_bytes = ((image_size + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+    vendor_end = vendor_start + vendor_bytes // SECTOR_SIZE - 1
+    table_sectors = len(table) // SECTOR_SIZE
     backup_lba = vendor_end + table_sectors + 1
+    partition = {
+        "index": slot + 1,
+        "name": "GBVENDOR",
+        "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "guid": "4ab7c002-7400-4bab-b412-43cbd52b9fb1",
+        "offset": vendor_start * SECTOR_SIZE,
+        "bytes": vendor_bytes,
+        "attributes": 0,
+    }
+    layout = {"table": table, "header": header, "backup": backup_lba}
+    new_table, new_header, backup_header = gpt_payload(
+        layout,
+        [partition],
+        disk_bytes=(backup_lba + 1) * SECTOR_SIZE,
+    )
 
-    entry = bytearray(entry_size)
-    entry[:16] = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le
-    entry[16:32] = uuid.UUID("4ab7c002-7400-4bab-b412-43cbd52b9fb1").bytes_le
-    struct.pack_into("<QQQ", entry, 32, vendor_start, vendor_end, 0)
-    encoded_name = "GBVENDOR".encode("utf-16le")
-    require(len(encoded_name) <= 72, "GBVENDOR partition name is too long.")
-    entry[56:56 + len(encoded_name)] = encoded_name
-    table[slot * entry_size : (slot + 1) * entry_size] = entry
+    # Keep the protective MBR length in sync with the expanded virtual disk.
+    new_mbr = bytearray(mbr)
+    require(new_mbr[510:512] == b"\x55\xaa", "Invalid parent MBR signature.")
+    require(new_mbr[450] == 0xEE, "Parent MBR is missing its protective GPT entry.")
+    struct.pack_into("<I", new_mbr, 458, min(backup_lba, 0xFFFFFFFF))
 
-    struct.pack_into("<Q", header, 32, backup_lba)
-    struct.pack_into("<Q", header, 48, vendor_end)
-    struct.pack_into("<I", header, 88, zlib.crc32(table))
-    struct.pack_into("<I", header, 16, 0)
-    struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
-
-    backup_header = bytearray(header)
-    struct.pack_into("<QQ", backup_header, 24, backup_lba, 1)
-    struct.pack_into("<Q", backup_header, 72, backup_lba - table_sectors)
-    struct.pack_into("<I", backup_header, 16, 0)
-    struct.pack_into("<I", backup_header, 16, zlib.crc32(backup_header[:92]))
-
-    struct.pack_into("<I", mbr, 458, min(backup_lba, 0xFFFFFFFF))
-    return vendor_start, backup_lba, bytes(mbr), bytes(header), bytes(table), bytes(backup_header), table_lba
+    return (
+        vendor_start,
+        backup_lba,
+        bytes(new_mbr),
+        new_header,
+        new_table,
+        backup_header,
+        table_lba,
+    )
 
 
 def write_qcow_overlay(environment, output_dir, image_fd, vendor_image,
