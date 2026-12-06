@@ -288,6 +288,68 @@ def verify_write_critical_files_do_not_use_assert():
 
 verify_write_critical_files_do_not_use_assert()
 
+def verify_userdata_gpt_payload():
+    import maintain_userdata_guest
+
+    entry_size=128
+    table=bytearray(128*entry_size)
+    parts=[]
+    definitions=[
+        ("userdata",maintain_userdata_guest.USER_GUID,14598275072,4336885760),
+        ("GBRUNCH",maintain_userdata_guest.EXTRA_GUIDS["GBRUNCH"],20<<30,64<<20),
+        ("GBVENDOR",maintain_userdata_guest.EXTRA_GUIDS["GBVENDOR"],21<<30,8<<30),
+        ("GBLOG",maintain_userdata_guest.EXTRA_GUIDS["GBLOG"],29<<30,256<<20),
+    ]
+    for index,(name,guid,offset,size) in enumerate(definitions,1):
+        entry=bytearray(entry_size)
+        entry[:16]=uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le
+        entry[16:32]=uuid.UUID(guid).bytes_le
+        struct.pack_into("<QQQ",entry,32,offset//512,(offset+size)//512-1,0)
+        encoded=name.encode("utf-16le")
+        entry[56:56+len(encoded)]=encoded
+        table[(index-1)*entry_size:index*entry_size]=entry
+        parts.append(dict(index=index,name=name,guid=guid,offset=offset,bytes=size))
+
+    last_lba=(128<<30)//512-1
+    header=bytearray(512)
+    header[:8]=b"EFI PART"
+    struct.pack_into("<I",header,8,0x00010000)
+    struct.pack_into("<I",header,12,92)
+    struct.pack_into("<QQQQ",header,24,1,last_lba,34,last_lba-33)
+    header[56:72]=uuid.uuid4().bytes_le
+    struct.pack_into("<QIII",header,72,2,128,128,zlib.crc32(table))
+    struct.pack_into("<I",header,16,0)
+    struct.pack_into("<I",header,16,zlib.crc32(header[:92]))
+    mbr=bytearray(512)
+    mbr[450]=0xEE
+    mbr[510:512]=b"\x55\xaa"
+
+    start=40<<30
+    size=64<<30
+    new_table,new_header,backup,new_mbr,sectors=maintain_userdata_guest.build_userdata_gpt(
+        parts,parts[0],mbr,header,table,last_lba,start,size
+    )
+    check(new_table[128:]==table[128:],"Non-userdata GPT entries changed.")
+    check(struct.unpack_from("<QQ",new_table,32)==(start//512,(start+size)//512-1))
+    check(struct.unpack_from("<Q",new_header,48)[0]==last_lba-sectors-1)
+    check(struct.unpack_from("<I",new_mbr,458)[0]==last_lba)
+
+    header_copy=bytearray(new_header[:92])
+    header_crc=struct.unpack_from("<I",header_copy,16)[0]
+    header_copy[16:20]=bytes(4)
+    check(zlib.crc32(header_copy)==header_crc,"New primary GPT header CRC mismatch.")
+    check(zlib.crc32(new_table)==struct.unpack_from("<I",new_header,88)[0],
+          "New primary GPT table CRC mismatch.")
+
+    backup_copy=bytearray(backup[:92])
+    backup_crc=struct.unpack_from("<I",backup_copy,16)[0]
+    backup_copy[16:20]=bytes(4)
+    check(zlib.crc32(backup_copy)==backup_crc,"New backup GPT header CRC mismatch.")
+    check(struct.unpack_from("<Q",backup,72)[0]==last_lba-sectors,
+          "New backup GPT table LBA mismatch.")
+
+verify_userdata_gpt_payload()
+
 def verify_sparse_super_reader():
     import prepare_cuttlefish
 
