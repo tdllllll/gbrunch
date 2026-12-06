@@ -37,10 +37,10 @@ Have about 3GB free on Mac. Existing Python/QEMU/mtools suffice. Extract in Down
 
 If 240.1GB GBRUNCH SSD remains disk21 (not 1TB disk6):
 
-  sudo "$(command -v python3)" update_external_ssd_macos.py \\
-    --disk /dev/disk21 \\
-    --qemu "$(command -v qemu-system-x86_64)" \\
-    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \\
+  sudo "$(command -v python3)" update_external_ssd_macos.py --version 6 \
+    --disk /dev/disk21 \
+    --qemu "$(command -v qemu-system-x86_64)" \
+    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \
     --work "$HOME/Downloads/gbrunch-compat-v6-update-1"
 
 Use a NEW work directory. Wait for Completed update before ejecting. Reconstruction

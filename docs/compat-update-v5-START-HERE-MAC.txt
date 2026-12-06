@@ -34,10 +34,10 @@ Requires about 2GB Mac free space, existing Python/QEMU/mtools. Extract in Downl
 
 If 240.1GB GBRUNCH SSD is still disk21 (not the 1TB disk6), run:
 
-  sudo "$(command -v python3)" update_external_ssd_macos.py \\
-    --disk /dev/disk21 \\
-    --qemu "$(command -v qemu-system-x86_64)" \\
-    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \\
+  sudo "$(command -v python3)" update_external_ssd_macos.py --version 5 \
+    --disk /dev/disk21 \
+    --qemu "$(command -v qemu-system-x86_64)" \
+    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \
     --work "$HOME/Downloads/gbrunch-compat-v5-update-1"
 
 Use a NEW work directory. Wait for Completed update; keep local backups. The

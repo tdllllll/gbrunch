@@ -12,17 +12,17 @@ VERSIONS={
     3:{
         "compat_source":"build/compat-weaver-v3/compat.ext4",
         "evidence":["compat-update-vm-test.json","compat-update-host-test.txt","compat-v3-runtime.json","graphics-memfd-before.txt","graphics-memfd-after.txt"],
-        "source_extra":["check_graphics_memfd_policy.c","test_android_persistlogs.py"],
+        "source_extra":[],
     },
     4:{
         "compat_source":"build/compat-weaver-v3/compat.ext4",
         "evidence":["compat-update-v4-vm-test.json","compat-update-v4-host-test.txt","compat-v3-runtime.json","hp-v3-settings-policy-before.txt","hp-v3-settings-policy-after.txt"],
-        "source_extra":["check_graphics_memfd_policy.c"],
+        "source_extra":[],
     },
     5:{
         "compat_source":"build/compat-graphics-v5/compat.ext4",
         "evidence":["compat-update-v5-vm-test.json","compat-update-v5-host-test.txt","compat-v5-final-runtime.json","graphics-v5-audit-before.txt","graphics-v5-audit-after.txt","logger-v3-failure-tests.json"],
-        "source_extra":["graphics_client_domains.json","list_policy_attribute.c","android_persistlogs.sh","test_android_persistlogs.py","prepare_compat_runtime_view.py","check_graphics_memfd_policy.c"],
+        "source_extra":["graphics_client_domains.json","list_policy_attribute.c","android_persistlogs.sh","test_android_persistlogs.py","prepare_compat_runtime_view.py"],
     },
     6:{
         "compat_source":"build/compat-radio-v6/compat.ext4",
@@ -34,6 +34,7 @@ COMMON_SOURCE=[
     "compat_update_guest.py","native_vendor_in_vm.py","inspect_recovery.py",
     "maintain_userdata_guest.py","build_local_tool_vm.py","build_compat_probe.py",
     "build_compat_update_vm.py","test_compat_update_vm.py","test_compat_update_host.py",
+    "check_graphics_memfd_policy.c","extend_vendor_policy.c",
     "package_compat_update.py",
 ]
 def main():
