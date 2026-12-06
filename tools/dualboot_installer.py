@@ -61,19 +61,41 @@ def standalone_loop_identity(path,st):
  with open(path,'rb') as f:require(struct.unpack('I',fcntl.ioctl(f,0x125e,bytes(4)))[0]==1,'Source loop must be read-only')
  require(capacity(path)==ss.st_size,'Loop must expose the complete source image')
  return dict(path=str(path),bytes=ss.st_size,rdev=st.st_rdev,sysfs=str(sys.resolve()),serial='USB-IMAGE:'+parent['serial'],usb=True,payload_identity=marker,parent_usb=parent)
-def read_layout(path):
+def read_layout(path,allowed_entry_counts=(128,),allow_hybrid_mbr=False):
+ """Read a checked GPT snapshot; callers retain their own media/profile policy."""
  with open(path,'rb',buffering=0) as f:
-  parts=gpt(f);f.seek(0);mbr=f.read(512);header=f.read(512)
-  tlba,count,esz=struct.unpack_from('<QII',header,72)
-  require(tlba==2 and count==128 and esz==128,'Only standard 128-entry GPT is supported')
-  backup=struct.unpack_from('<Q',header,32)[0];require((backup+1)*512==capacity(path),'GPT must already match disk size')
-  f.seek(tlba*512);table=f.read(count*esz);f.seek((backup-32)*512);tail=f.read(33*512)
- require(mbr[510:]==b'\x55\xaa' and mbr[450]==0xee and all(mbr[446+i*16+4]==0 for i in [1,2,3]),'Protective GPT MBR required; hybrid MBR refused')
+  parts=gpt(f)
+  f.seek(0);mbr=f.read(512);header=f.read(512)
+  require(len(mbr)==512 and len(header)==512,'Truncated protective MBR or primary GPT header')
+  table_lba,count,entry_size=struct.unpack_from('<QII',header,72)
+  require(table_lba==2 and count in allowed_entry_counts and entry_size==128,'Unsupported GPT geometry')
+  table_bytes=count*entry_size
+  require(table_bytes>0 and table_bytes%512==0,'GPT entry array must occupy whole sectors')
+  table_sectors=table_bytes//512
+  backup=struct.unpack_from('<Q',header,32)[0]
+  require((backup+1)*512==capacity(path),'GPT must already match disk size')
+  stream_size=capacity(path)
+  require(backup*512+512<=stream_size,'Backup GPT header exceeds disk')
+  f.seek(backup*512);backup_header=f.read(512)
+  require(len(backup_header)==512 and backup_header[:8]==b'EFI PART','Invalid backup GPT header')
+  backup_table_lba,backup_count,backup_entry_size=struct.unpack_from('<QII',backup_header,72)
+  require((backup_count,backup_entry_size)==(count,entry_size),'Primary/backup GPT geometry differs')
+  require(backup_table_lba+table_sectors==backup,'Backup GPT entry array is not adjacent to its header')
+  f.seek(table_lba*512);table=f.read(table_bytes)
+  require(len(table)==table_bytes,'Truncated primary GPT entry array')
+  f.seek(backup_table_lba*512);tail=f.read(table_bytes+512)
+  require(len(tail)==table_bytes+512 and tail[:table_bytes]==table,'Primary/backup GPT entry arrays differ')
+ require(mbr[510:]==b'\x55\xaa','Invalid protective MBR signature')
+ protective=any(mbr[446+i*16+4]==0xee for i in range(4))
+ require(protective,'Protective GPT MBR entry is missing')
+ if not allow_hybrid_mbr:
+  require(mbr[450]==0xee and all(mbr[446+i*16+4]==0 for i in [1,2,3]),'Hybrid MBR refused')
  spans=sorted((p['offset'],p['offset']+p['bytes']) for p in parts)
  require(all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),'Overlapping GPT partitions')
  first,last=struct.unpack_from('<QQ',header,40)
  require(all(first*512<=a<b<=(last+1)*512 for a,b in spans),'Partition outside usable GPT range')
- return dict(parts=parts,mbr=mbr,header=header,table=table,tail=tail,backup=backup,hash=hashlib.sha256(mbr+header+table+tail).hexdigest())
+ return dict(parts=parts,mbr=mbr,header=header,table=table,tail=tail,backup=backup,
+             table_sectors=table_sectors,hash=hashlib.sha256(mbr+header+table+tail).hexdigest())
 def unmounted(path):
  name=pathlib.Path(path).resolve().name;sys=pathlib.Path('/sys/class/block')/name
  nodes=[sys,*[p for p in sys.glob(name+'*') if (p/'partition').exists()]]

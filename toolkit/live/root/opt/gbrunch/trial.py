@@ -7,14 +7,10 @@ from inspect_recovery import gpt
 from toolbox_source import local_source
 M=1<<20;G=1<<30
 def layout(path):
- with open(path,'rb') as f:
-  parts=gpt(f);f.seek(0);mbr=f.read(512);header=f.read(512);tlba,count,esz=struct.unpack_from('<QII',header,72)
-  require(tlba==2 and esz==128 and count in (128,248),'Unsupported toolbox GPT')
-  f.seek(tlba*512);table=f.read(count*esz);backup=struct.unpack_from('<Q',header,32)[0];ts=(len(table)+511)//512
-  require((backup+1)*512==capacity(path),'Initialize USB storage and reboot first')
-  f.seek((backup-ts)*512);tail=f.read((ts+1)*512)
+ result=read_layout(path,allowed_entry_counts=(128,248),allow_hybrid_mbr=True)
+ parts=result['parts']
  require(len(parts)==4 and [p['name'] for p in parts]==['ISO9660','Appended2','Gap1','GBWORK'],'Requires a toolbox USB with workspace and no existing trial')
- return dict(parts=parts,mbr=mbr,header=header,table=table,backup=backup,ts=ts,tail=tail,hash=__import__('hashlib').sha256(mbr+header+table+tail).hexdigest())
+ return result
 def plan_trial(source,target):
  si=identity(source);ti=identity(target);require(si['usb'] and ti['usb'],'Source and boot USB must be verified USB objects')
  old=layout(target);sl=read_layout(source);cursor=(max(p['offset']+p['bytes'] for p in old['parts'])+M-1)//M*M
@@ -73,14 +69,14 @@ def apply_trial(plan,old,log,confirmation,assets):
    require(identity(source)==plan['source'] and identity(target)==plan['target'],'Source/target identity changed during copy')
    require(layout(target)['hash']==old['hash'],'Boot USB GPT changed during copy')
    table,h,bh=gpt_payload(old,plan['new_partitions']);started=True
-   for offset,data in [((old['backup']-old['ts'])*512,table),(old['backup']*512,bh),(1024,table),(512,h)]:write_all(dst,data,offset);os.fsync(dst)
+   for offset,data in [((old['backup']-old['table_sectors'])*512,table),(old['backup']*512,bh),(1024,table),(512,h)]:write_all(dst,data,offset);os.fsync(dst)
    with open(target,'rb') as f:parts=gpt(f)
    require(len(parts)==4+len(plan['new_partitions']),'GPT readback count mismatch')
    for p in old['parts']:require(next(x for x in parts if x['index']==p['index'])==p,'Toolbox/workspace GPT entry changed')
    state.update(phase='complete; reboot required',gpt_committed=True,toolbox_and_workspace_preserved=True);save()
   except Exception as exc:
    if started:
-    write_all(dst,old['tail'],(old['backup']-old['ts'])*512);write_all(dst,old['mbr']+old['header']+old['table'],0);os.fsync(dst);require(layout(target)['hash']==old['hash'],'GPT rollback failed')
+    write_all(dst,old['tail'],(old['backup']-old['table_sectors'])*512);write_all(dst,old['mbr']+old['header']+old['table'],0);os.fsync(dst);require(layout(target)['hash']==old['hash'],'GPT rollback failed')
    state.update(phase='failed; trial not enabled',error=repr(exc),gpt_committed=False);save();raise
   finally:os.close(src);os.close(dst)
  finally:shutil.rmtree(next(iter(payloads.values())).parent)
