@@ -214,6 +214,8 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/prepare_cuttlefish.py",
         ROOT / "tools/stage_security.py",
         ROOT / "tools/prepare_recovery.py",
+        ROOT / "tools/assemble_external_lab.py",
+        ROOT / "tools/assemble_native_android.py",
     ]
     for path in scripts:
         spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
