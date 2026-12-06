@@ -5,6 +5,8 @@ import dualboot_installer as m
 import inspect_recovery
 import prepare_recovery
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
 def verify_cpio_path_guard():
     def entry(name, payload):
         encoded=name.encode()+b"\0"

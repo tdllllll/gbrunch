@@ -23,3 +23,5 @@ jobs:
         run: python -m compileall -q .
       - name: Run shared disk and recovery helper tests
         run: python tools/test_installer_block_guest.py --helpers-only
+      - name: Verify critical guards with optimized Python
+        run: python -O tools/test_installer_block_guest.py --helpers-only
