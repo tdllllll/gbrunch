@@ -71,13 +71,17 @@ class SparseSuper:
 
 def read_sparse_super(path):
     with pathlib.Path(path).open("rb") as stream:
+        stream.seek(0, 2)
+        file_size = stream.tell()
+        stream.seek(0)
         header = stream.read(28)
         require(len(header) == 28, "Truncated Android sparse image header.")
-        magic, major, minor, file_header_size, chunk_header_size, block_size, blocks, chunk_count, _ = (
+        magic, major, _, file_header_size, chunk_header_size, block_size, blocks, chunk_count, _ = (
             struct.unpack("<IHHHHIIII", header)
         )
         require(magic == 0xED26FF3A and major == 1, "Unsupported Android sparse image format.")
-        require(file_header_size >= 28 and chunk_header_size >= 12, "Invalid sparse image header sizes.")
+        require(28 <= file_header_size <= file_size, "Invalid sparse image file-header size.")
+        require(chunk_header_size >= 12, "Invalid sparse image chunk-header size.")
         require(block_size > 0 and block_size % 4 == 0, "Invalid sparse image block size.")
 
         stream.seek(file_header_size)
@@ -90,14 +94,33 @@ def read_sparse_super(path):
             kind, _, block_count, total_size = struct.unpack_from("<HHII", chunk_header)
             logical_size = block_count * block_size
             data_offset = chunk_start + chunk_header_size
-            require(total_size >= chunk_header_size, f"Invalid sparse chunk size {index}.")
+            payload_size = total_size - chunk_header_size
+            require(payload_size >= 0, f"Invalid sparse chunk size {index}.")
+
+            if kind == 0xCAC1:  # RAW
+                require(payload_size == logical_size, f"RAW chunk {index} has inconsistent size.")
+            elif kind == 0xCAC2:  # FILL
+                require(
+                    payload_size == 4 and logical_size > 0,
+                    f"FILL chunk {index} must contain one four-byte pattern.",
+                )
+            elif kind == 0xCAC3:  # DONT_CARE
+                require(payload_size == 0, f"DONT_CARE chunk {index} contains unexpected payload.")
+            else:
+                raise ValueError(f"Unsupported Android sparse chunk type: {kind:#x}")
+
+            chunk_end = chunk_start + total_size
+            require(chunk_end <= file_size, f"Sparse chunk {index} exceeds its archive.")
             chunks.append((logical_position, logical_position + logical_size, kind, data_offset))
             logical_position += logical_size
-            stream.seek(chunk_start + total_size)
+            stream.seek(chunk_end)
 
-        require(logical_position == blocks * block_size, "Sparse chunks do not cover the declared image size.")
+        require(stream.tell() == file_size, "Sparse image contains unparsed trailing bytes.")
+        require(
+            logical_position == blocks * block_size,
+            "Sparse chunks do not cover the declared image size.",
+        )
         return chunks
-
 
 def extract_logical_partitions(super_image, metadata, output_dir):
     output_dir.mkdir(parents=True, exist_ok=True)

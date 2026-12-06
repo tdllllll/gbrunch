@@ -215,6 +215,42 @@ def verify_build_scripts_are_import_safe():
  
 verify_build_scripts_are_import_safe()
 
+def verify_sparse_super_reader():
+    import prepare_cuttlefish
+
+    def chunk(kind, data, blocks):
+        return struct.pack("<HHII",kind,0,blocks,12+len(data))+data
+
+    raw=b"abcd"
+    fill=b"WXYZ"
+    image_bytes=(
+        struct.pack("<IHHHHIIII",0xED26FF3A,1,0,28,12,4,3,3,0)
+        +chunk(0xCAC1,raw,1)
+        +chunk(0xCAC2,fill,1)
+        +chunk(0xCAC3,b"",1)
+    )
+    with tempfile.TemporaryDirectory(prefix="gbrunch-sparse-super-") as td:
+        image=pathlib.Path(td)/"super.sparse"
+        image.write_bytes(image_bytes)
+        chunks=prepare_cuttlefish.read_sparse_super(image)
+        with image.open("rb") as stream:
+            sparse=prepare_cuttlefish.SparseSuper(stream,chunks)
+            assert sparse.read(12)==b"abcdWXYZ"+bytes(4)
+            sparse.seek(4)
+            assert sparse.read(4)==b"WXYZ"
+
+        malformed=bytearray(image_bytes)
+        struct.pack_into("<I",malformed,28+8,12)
+        image.write_bytes(malformed)
+        try:
+            prepare_cuttlefish.read_sparse_super(image)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Malformed RAW sparse chunk was accepted")
+
+verify_sparse_super_reader()
+
 if '--helpers-only' in sys.argv:
  print('GBRUNCH_CORE_HELPERS_PASS')
  raise SystemExit(0)
