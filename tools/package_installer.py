@@ -22,7 +22,7 @@ USB_SOURCE = [
 ]
 STANDALONE_SOURCE = [
     "googlebook_boot_menu.py", "assemble_native_android.py", "assemble_external_lab.py",
-    "inspect_recovery.py", "dualboot_installer.py", "installer_console.py",
+    "prepare_recovery.py", "inspect_recovery.py", "dualboot_installer.py", "installer_console.py",
     "installer_init.sh", "standalone_bootstrap.py", "prepare_standalone_guest.py",
     "build_installer_usb.py", "build_standalone_assets.py", "package_installer.py",
     "prepare_native_android_gpu.py", "test_standalone_usb.py",
@@ -243,6 +243,8 @@ def package_standalone():
     ):
         copy_file(ROOT / "build/gbrunch-installer-v1-kit" / name, stage / name)
     copy_file(ROOT / "STANDALONE-INSTALLER.md", stage / "START-HERE-MAC.md")
+    lock = stage / "evidence" / "ruby-download.json"
+    copy_file(ROOT / "evidence/ruby-download.json", lock)
 
     with (stage / "SOURCES-AND-LICENSES.txt").open("a") as stream:
         stream.write(
