@@ -276,6 +276,11 @@ def verify_write_critical_files_do_not_use_assert():
         "tools/assemble_external_lab.py",
         "tools/prepare_cuttlefish.py",
         "tools/stage_security.py",
+        "tools/maintain_external_ssd_macos.py",
+        "tools/installer_console.py",
+        "tools/toolbox_source.py",
+        "toolkit/live/root/opt/gbrunch/storage.py",
+        "toolkit/live/root/opt/gbrunch/trial.py",
     ]
     for relative in critical:
         source=(ROOT/relative).read_text().splitlines()
