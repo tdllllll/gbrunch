@@ -39,6 +39,7 @@ free on the Mac for local vendor build and backups. Extract in Downloads, then:
 If the 240.1GB GBRUNCH SSD is still disk21 (NOT your 1TB disk6), run:
 
   sudo "$(command -v python3)" update_external_ssd_macos.py \\
+    --version 3 \\
     --disk /dev/disk21 \\
     --qemu "$(command -v qemu-system-x86_64)" \\
     --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \\

@@ -3,7 +3,7 @@
 import pathlib,shutil,hashlib,json,tarfile
 R=pathlib.Path(__file__).resolve().parents[1];O=R/'build/gbrunch-compat-v5-kit';O.mkdir(exist_ok=True)
 for name in ['linux-kernel','initrd.gz','runtime-manifest.json']:shutil.copy2(R/'build/compat-update-v5'/name,O/name)
-for name in ['update_external_ssd_v5_macos.py','maintain_external_ssd_macos.py']:shutil.copy2(R/'tools'/name,O/name)
+for name in ['update_external_ssd_macos.py','maintain_external_ssd_macos.py']:shutil.copy2(R/'tools'/name,O/name)
 shutil.copy2(R/'build/compat-graphics-v5/compat.ext4',O/'gbrunch-compat-v5.ext4')
 shutil.copytree(R/'build/logging-v2-patch/licenses',O/'licenses',dirs_exist_ok=True)
 shutil.copy2(R/'build/logging-v2-patch/SOURCES-AND-LICENSES.txt',O/'SOURCES-AND-LICENSES.txt')
@@ -13,7 +13,7 @@ shutil.copy2(R/'sources/gbos-vm/image/erofs_metadata.py',src/'erofs_metadata.py'
 for name in ['compat-update-v5-vm-test.json','compat-update-v5-host-test.txt','compat-v5-final-runtime.json','graphics-v5-audit-before.txt','graphics-v5-audit-after.txt','logger-v3-failure-tests.json']:shutil.copy2(R/'evidence'/name,O/name)
 original=R/'extracted/ruby/vendor_a-files/etc/selinux/precompiled_sepolicy'
 (O/'request.json').write_text(json.dumps({'original_policy_sha256':hashlib.sha256(original.read_bytes()).hexdigest()},indent=2)+'\n')
-assets=['linux-kernel','initrd.gz','gbrunch-compat-v5.ext4','request.json','update_external_ssd_v5_macos.py','maintain_external_ssd_macos.py']
+assets=['linux-kernel','initrd.gz','gbrunch-compat-v5.ext4','request.json','update_external_ssd_macos.py','maintain_external_ssd_macos.py']
 (O/'asset-hashes.json').write_text(json.dumps({n:hashlib.sha256((O/n).read_bytes()).hexdigest() for n in assets},indent=2)+'\n')
 (O/'START-HERE-MAC.txt').write_text("""GBRUNCH v5: application graphics audit + persistent diagnostics v3
 
@@ -51,7 +51,8 @@ Requires about 2GB Mac free space, existing Python/QEMU/mtools. Extract in Downl
 
 If 240.1GB GBRUNCH SSD is still disk21 (not the 1TB disk6), run:
 
-  sudo "$(command -v python3)" update_external_ssd_v5_macos.py \\
+  sudo "$(command -v python3)" update_external_ssd_macos.py \\
+    --version 5 \\
     --disk /dev/disk21 \\
     --qemu "$(command -v qemu-system-x86_64)" \\
     --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \\

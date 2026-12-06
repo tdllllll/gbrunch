@@ -3,7 +3,7 @@
 import pathlib,shutil,hashlib,json,tarfile
 R=pathlib.Path(__file__).resolve().parents[1];O=R/'build/gbrunch-compat-v4-kit';O.mkdir(exist_ok=True)
 for name in ['linux-kernel','initrd.gz','runtime-manifest.json']:shutil.copy2(R/'build/compat-update-v4'/name,O/name)
-for name in ['update_external_ssd_v4_macos.py','maintain_external_ssd_macos.py']:shutil.copy2(R/'tools'/name,O/name)
+for name in ['update_external_ssd_macos.py','maintain_external_ssd_macos.py']:shutil.copy2(R/'tools'/name,O/name)
 shutil.copy2(R/'build/compat-weaver-v3/compat.ext4',O/'gbrunch-compat-v4.ext4')
 shutil.copytree(R/'build/logging-v2-patch/licenses',O/'licenses',dirs_exist_ok=True)
 shutil.copy2(R/'build/logging-v2-patch/SOURCES-AND-LICENSES.txt',O/'SOURCES-AND-LICENSES.txt')
@@ -13,7 +13,7 @@ shutil.copy2(R/'sources/gbos-vm/image/erofs_metadata.py',src/'erofs_metadata.py'
 for name in ['compat-update-v4-vm-test.json','compat-update-v4-host-test.txt','compat-v3-runtime.json','hp-v3-settings-policy-before.txt','hp-v3-settings-policy-after.txt']:shutil.copy2(R/'evidence'/name,O/name)
 original=R/'extracted/ruby/vendor_a-files/etc/selinux/precompiled_sepolicy'
 (O/'request.json').write_text(json.dumps({'original_policy_sha256':hashlib.sha256(original.read_bytes()).hexdigest()},indent=2)+'\n')
-assets=['linux-kernel','initrd.gz','gbrunch-compat-v4.ext4','request.json','update_external_ssd_v4_macos.py','maintain_external_ssd_macos.py']
+assets=['linux-kernel','initrd.gz','gbrunch-compat-v4.ext4','request.json','update_external_ssd_macos.py','maintain_external_ssd_macos.py']
 (O/'asset-hashes.json').write_text(json.dumps({n:hashlib.sha256((O/n).read_bytes()).hexdigest() for n in assets},indent=2)+'\n')
 (O/'START-HERE-MAC.txt').write_text('''GBRUNCH compatibility v4: Settings graphics metadata
 
@@ -39,7 +39,8 @@ free on the Mac for local vendor build and backups. Extract in Downloads, then:
 
 If the 240.1GB GBRUNCH SSD is still disk21 (NOT your 1TB disk6), run:
 
-  sudo "$(command -v python3)" update_external_ssd_v4_macos.py \\
+  sudo "$(command -v python3)" update_external_ssd_macos.py \\
+    --version 4 \\
     --disk /dev/disk21 \\
     --qemu "$(command -v qemu-system-x86_64)" \\
     --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \\
