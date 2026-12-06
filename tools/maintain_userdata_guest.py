@@ -540,6 +540,10 @@ def main():
     request = validate_request()
     parts, userdata, mbr, header, table, backup_header = layout(DISK)
     capacity = disk_capacity()
+    require(
+        struct.unpack_from("<Q", header, 32)[0] == capacity // 512 - 1,
+        "The current backup GPT header is not at the end of the source disk.",
+    )
     before = superblock(DISK, userdata["offset"])
     require(
         before["filesystem_bytes"] <= userdata["bytes"],
