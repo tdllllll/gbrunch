@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Open-source update VM; source SSD read-only, generated Google bytes stay local."""
-import gzip,pathlib,stat,json,hashlib
+import argparse,gzip,pathlib,stat,json,hashlib
 import build_local_tool_vm as base
 from prepare_native_android_gpu import entry
-R=pathlib.Path(__file__).resolve().parents[1];O=R/'build/compat-update-v3';O.mkdir(exist_ok=True)
+R=pathlib.Path(__file__).resolve().parents[1]
+p=argparse.ArgumentParser(description=__doc__)
+p.add_argument('--version',type=int,choices=range(3,7),default=6)
+version=p.parse_args().version
+O=R/f'build/compat-update-v{version}';O.mkdir(exist_ok=True)
 base.entries.clear();base.origins.clear()
 for name in ['compat_update_guest.py','native_vendor_in_vm.py','maintain_userdata_guest.py','inspect_recovery.py']:base.copy(R/'tools'/name,'payload/'+name)
 base.copy(R/'build/check-graphics-memfd-policy','bin/check-graphics-memfd-policy',True);base.libs(R/'build/check-graphics-memfd-policy')

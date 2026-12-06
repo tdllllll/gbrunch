@@ -8,7 +8,7 @@ shutil.copy2(R/'build/compat-graphics-v5/compat.ext4',O/'gbrunch-compat-v5.ext4'
 shutil.copytree(R/'build/logging-v2-patch/licenses',O/'licenses',dirs_exist_ok=True)
 shutil.copy2(R/'build/logging-v2-patch/SOURCES-AND-LICENSES.txt',O/'SOURCES-AND-LICENSES.txt')
 src=O/'source';src.mkdir(exist_ok=True)
-for name in ['compat_update_guest.py','native_vendor_in_vm.py','build_compat_update_v5_vm.py','inspect_recovery.py','maintain_userdata_guest.py','build_local_tool_vm.py','build_compat_probe.py','check_graphics_memfd_policy.c','extend_vendor_policy.c','graphics_client_domains.json','list_policy_attribute.c','android_persistlogs.sh','test_android_persistlogs.py','prepare_compat_runtime_view.py','test_compat_update_v5_vm.py','test_compat_update_host.py','package_compat_update_v5.py']:shutil.copy2(R/'tools'/name,src/name)
+for name in ['compat_update_guest.py','native_vendor_in_vm.py','build_compat_update_vm.py','inspect_recovery.py','maintain_userdata_guest.py','build_local_tool_vm.py','build_compat_probe.py','check_graphics_memfd_policy.c','extend_vendor_policy.c','graphics_client_domains.json','list_policy_attribute.c','android_persistlogs.sh','test_android_persistlogs.py','prepare_compat_runtime_view.py','test_compat_update_v5_vm.py','test_compat_update_host.py','package_compat_update_v5.py']:shutil.copy2(R/'tools'/name,src/name)
 shutil.copy2(R/'sources/gbos-vm/image/erofs_metadata.py',src/'erofs_metadata.py')
 for name in ['compat-update-v5-vm-test.json','compat-update-v5-host-test.txt','compat-v5-final-runtime.json','graphics-v5-audit-before.txt','graphics-v5-audit-after.txt','logger-v3-failure-tests.json']:shutil.copy2(R/'evidence'/name,O/name)
 original=R/'extracted/ruby/vendor_a-files/etc/selinux/precompiled_sepolicy'
