@@ -5,6 +5,7 @@ Sparse-super reads avoid materializing the full logical disk.
 """
 import bisect
 import json
+import os
 import pathlib
 import re
 import struct
@@ -149,7 +150,7 @@ def extract_logical_partitions(super_image, metadata, output_dir):
 
 def extract_security_apexes(output_dir):
     local = ROOT / "tools/local"
-    environment = dict(__import__("os").environ)
+    environment = os.environ.copy()
     environment["LD_LIBRARY_PATH"] = str(local / "usr/lib/x86_64-linux-gnu")
 
     vendor_files = output_dir / "vendor-files"

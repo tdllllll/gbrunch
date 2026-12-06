@@ -4,7 +4,7 @@
 Only new regular output files are accepted. Proprietary recovery and generated
 vendor/ramdisk stay local. The default entry is HP/QEMU-gated; other hardware requires explicit experimental selection.
 """
-import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile,uuid,zlib
+import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile
 from inspect_recovery import decompress,align,u32
 from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index,require,sha_file
 from googlebook_boot_menu import render as render_boot_menu

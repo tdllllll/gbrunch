@@ -16,7 +16,6 @@ import shutil
 import struct
 import subprocess
 import tarfile
-import uuid
 import zlib
 
 from dualboot_installer import gpt_payload, next_free_gpt_index

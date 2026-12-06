@@ -6,7 +6,6 @@ import json
 import os
 import pathlib
 import subprocess
-import urllib.request
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
