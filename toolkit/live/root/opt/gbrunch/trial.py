@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Deploy the verified local build ONLY into the boot USB's reserved tail."""
-import pathlib,sys,subprocess,json,struct,zlib,uuid,os,fcntl,datetime,shutil,traceback
+import pathlib,sys,subprocess,json,struct,uuid,os,fcntl,datetime,shutil,traceback
 sys.path.insert(0,'/opt/gbrunch/source')
-from dualboot_installer import require,identity,capacity,read_layout,sha_range,digest,Writer,prepare_payloads,command,write_all,validate_plan_layout
+from dualboot_installer import require,identity,capacity,read_layout,digest,Writer,copy_partition,gpt_payload,prepare_payloads,command,write_all,validate_plan_layout
 from inspect_recovery import gpt
-from toolbox_source import local_source,workspace
+from toolbox_source import local_source
 M=1<<20;G=1<<30
 def layout(path):
  with open(path,'rb') as f:
@@ -26,33 +26,29 @@ def plan_trial(source,target):
  require(cursor<=(last+1)*512,'USB tail is too small for the trial and fresh 16 GiB Android data')
  value=dict(source=si,target=ti,source_gpt_sha256=sl['hash'],target_gpt_sha256=old['hash'],existing_partitions=old['parts'],new_partitions=new,userdata_gib=16,fixture=False,required_bytes=cursor-new[0]['offset'])
  value['plan_sha256']=digest(value);return value,old
-def commit_payload(old,new):
- table=bytearray(old['table'])
- for p in new:
-  e=bytearray(128);e[:16]=uuid.UUID(p['type_guid']).bytes_le;e[16:32]=uuid.UUID(p['guid']).bytes_le;struct.pack_into('<QQQ',e,32,p['offset']//512,(p['offset']+p['bytes'])//512-1,p['attributes']);name=p['name'].encode('utf-16le');e[56:56+len(name)]=name;off=(p['index']-1)*128;require(not any(table[off:off+128]),'Occupied GPT slot');table[off:off+128]=e
- h=bytearray(old['header']);struct.pack_into('<I',h,88,zlib.crc32(table));struct.pack_into('<I',h,16,0);struct.pack_into('<I',h,16,zlib.crc32(h[:92]));bh=bytearray(h);struct.pack_into('<QQ',bh,24,old['backup'],1);struct.pack_into('<Q',bh,72,old['backup']-old['ts']);struct.pack_into('<I',bh,16,0);struct.pack_into('<I',bh,16,zlib.crc32(bh[:92]));return table,h,bh
 def apply_trial(plan,old,log,confirmation,assets):
  value=dict(plan);token=value.pop('plan_sha256');require(digest(value)==token and confirmation=='TRY '+token[:12],'Confirmation/plan mismatch')
  source=plan['source']['path'];target=plan['target']['path']
  require(identity(source)==plan['source'] and identity(target)==plan['target'],'Source/boot USB identity changed')
- require(layout(target)['hash']==old['hash'] and read_layout(source)['hash']==plan['source_gpt_sha256'],'GPT changed before copying')
- validate_plan_layout(plan,read_layout(source),old)
+ source_layout=read_layout(source)
+ require(layout(target)['hash']==old['hash'] and source_layout['hash']==plan['source_gpt_sha256'],'GPT changed before copying')
+ validate_plan_layout(plan,source_layout,old)
+ source_parts={p['name']:p for p in source_layout['parts']}
  log.mkdir(parents=True,exist_ok=False);(log/'plan.json').write_text(json.dumps(plan,indent=2)+'\n');(log/'original-primary.bin').write_bytes(old['mbr']+old['header']+old['table']);(log/'original-backup.bin').write_bytes(old['tail']);os.sync()
  state=dict(phase='preparing files',gpt_committed=False)
  def save():
   (log/'status.json').write_text(json.dumps(state,indent=2)+'\n');os.sync()
- save();payloads=prepare_payloads(plan,log,assets)
+ save();payloads=prepare_payloads(plan,log,assets,source_layout)
  try:
   fat=payloads['EFI-SYSTEM'];command(log,'trial-efi-label','mlabel','-i',fat,'::GBTRIAL_EFI')
   require((assets/'trial-BOOTX64.EFI').is_file(),'Trial EFI loader asset missing')
   command(log,'trial-efi-loader','mcopy','-o','-i',fat,assets/'trial-BOOTX64.EFI','::/EFI/BOOT/BOOTX64.EFI')
   # Retain the original HP/QEMU hardware gate and verbose Android command line.
-  cfg=subprocess.check_output(['mcopy','-i',str(fat),'::/EFI/GBRUNCH/grub.cfg','-'],text=True)
-  original_efi=next(p for p in read_layout(source)['parts'] if p['name']=='EFI-SYSTEM')
+  original_efi=source_parts['EFI-SYSTEM']
   sourcefat=log/'source-efi.fat'
   with open(source,'rb') as f,sourcefat.open('wb') as out:f.seek(original_efi['offset']);out.write(f.read(original_efi['bytes']))
   cfg=subprocess.check_output(['mcopy','-i',str(sourcefat),'::/EFI/GBRUNCH/grub.cfg','-'],text=True);sourcefat.unlink()
-  oldguid=next(p['guid'] for p in read_layout(source)['parts'] if p['name']=='boot_a');newguid=next(p['guid'] for p in plan['new_partitions'] if p['source_name']=='boot_a')
+  oldguid=source_parts['boot_a']['guid'];newguid=next(p['guid'] for p in plan['new_partitions'] if p['source_name']=='boot_a')
   require('androidboot.boot_part_uuid='+oldguid in cfg,'Missing known boot UUID');cfg=cfg.replace('androidboot.boot_part_uuid='+oldguid,'androidboot.boot_part_uuid='+newguid)
   config=log/'trial-grub.cfg';config.write_text(cfg);command(log,'trial-config','mcopy','-o','-i',fat,config,'::/EFI/GBRUNCH/grub.cfg');command(log,'trial-efi-fsck','fsck.fat','-n',fat)
   src=os.open(source,os.O_RDONLY);dst=os.open(target,os.O_RDWR);started=False
@@ -63,13 +59,8 @@ def apply_trial(plan,old,log,confirmation,assets):
    for p in plan['new_partitions']:
     if p['source_name']=='userdata':continue
     print('Copying and verifying '+p['name'],flush=True)
-    local=payloads.get(p['source_name']);fd=os.open(local,os.O_RDONLY) if local else src;offset=0 if local else p['source_offset'];size=local.stat().st_size if local else p['source_bytes']
-    try:
-     for pos in range(0,size,4*M):
-      b=os.pread(fd,min(4*M,size-pos),offset+pos);require(len(b)==min(4*M,size-pos),'Source short read');writer.write(p['offset']+pos,b)
-     os.fsync(dst);require(sha_range(target,p['offset'],size)==sha_range(local or source,offset,size),'Trial copy readback failed')
-    finally:
-     if local:os.close(fd)
+    local=payloads.get(p['source_name'])
+    copy_partition(src,dst,writer,source,target,p,local)
     state['last_verified_partition']=p['name'];save()
    p=next(p for p in plan['new_partitions'] if p['source_name']=='userdata')
    loop=subprocess.check_output(['losetup','--find','--show','--offset',str(p['offset']),'--sizelimit',str(p['bytes']),target],text=True).strip()
@@ -81,7 +72,7 @@ def apply_trial(plan,old,log,confirmation,assets):
    finally:subprocess.run(['losetup','-d',loop],check=True)
    require(identity(source)==plan['source'] and identity(target)==plan['target'],'Source/target identity changed during copy')
    require(layout(target)['hash']==old['hash'],'Boot USB GPT changed during copy')
-   table,h,bh=commit_payload(old,plan['new_partitions']);started=True
+   table,h,bh=gpt_payload(old,plan['new_partitions']);started=True
    for offset,data in [((old['backup']-old['ts'])*512,table),(old['backup']*512,bh),(1024,table),(512,h)]:write_all(dst,data,offset);os.fsync(dst)
    with open(target,'rb') as f:parts=gpt(f)
    require(len(parts)==4+len(plan['new_partitions']),'GPT readback count mismatch')

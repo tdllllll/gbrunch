@@ -2,6 +2,35 @@
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
 import pathlib,json,hashlib,fcntl,struct
 import dualboot_installer as m
+import os
+import tempfile,uuid
+
+def verify_shared_disk_helpers():
+ for entries in (128,248):
+  layout={'table':bytearray(entries*128),'header':bytearray(512),'backup':8192}
+  part={'index':1,'type_guid':'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',
+        'guid':str(uuid.uuid4()),'offset':1<<20,'bytes':1<<20,
+        'attributes':0,'name':'GBRUNCH_TEST'}
+  _,_,backup=m.gpt_payload(layout,[part])
+  expected=8192-(entries*128//512)
+  assert struct.unpack_from('<Q',backup,72)[0]==expected
+
+ with tempfile.TemporaryDirectory(prefix='gbrunch-copy-test-') as td:
+  root=pathlib.Path(td);source=root/'source.bin';target=root/'target.bin'
+  data=(b'partition-copy-check-'*500000)+b'end'
+  source.write_bytes(data)
+  with target.open('wb') as f:f.truncate(16<<20)
+  partition={'name':'TEST','source_offset':19,'source_bytes':len(data),
+             'offset':4096,'bytes':((len(data)+(1<<20)-1)//(1<<20))*(1<<20)}
+  src=os.open(source,os.O_RDONLY);dst=os.open(target,os.O_RDWR)
+  try:
+   writer=m.Writer(dst,{'new_partitions':[partition]})
+   digest=m.copy_partition(src,dst,writer,source,target,partition)
+   assert digest==hashlib.sha256(data).hexdigest()
+   with target.open('rb') as f:f.seek(partition['offset']);assert f.read(len(data))==data
+  finally:os.close(src);os.close(dst)
+
+verify_shared_disk_helpers()
 assert pathlib.Path('/sys/class/dmi/id/sys_vendor').read_text().strip()=='QEMU'
 target='/dev/nvme0n1';meta=m.identity(target);assert meta['serial']=='GBRUNCH_TEST_BLOCK' and meta['bytes']==64*m.GiB
 sources=[]

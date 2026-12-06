@@ -125,11 +125,14 @@ def make_plan(source,target,userdata_gib=32,fixture=False):
 
 def gpt_payload(layout,new):
  table=bytearray(layout['table'])
+ require(len(table)%512==0,'GPT entry table is not sector aligned')
+ table_sectors=len(table)//512
+ require(table_sectors>0,'GPT entry table is empty')
  for p in new:
   off=(p['index']-1)*128;require(not any(table[off:off+128]),'Planned GPT slot is occupied')
   ent=bytearray(128);ent[:16]=uuid.UUID(p['type_guid']).bytes_le;ent[16:32]=uuid.UUID(p['guid']).bytes_le;struct.pack_into('<QQQ',ent,32,p['offset']//512,(p['offset']+p['bytes'])//512-1,p['attributes']);n=p['name'].encode('utf-16le');require(len(n)<=72,'Partition name too long');ent[56:56+len(n)]=n;table[off:off+128]=ent
  header=bytearray(layout['header']);struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0);struct.pack_into('<I',header,16,zlib.crc32(header[:92]))
- backup=bytearray(header);struct.pack_into('<QQ',backup,24,layout['backup'],1);struct.pack_into('<Q',backup,72,layout['backup']-32);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]));return bytes(table),bytes(header),bytes(backup)
+ backup=bytearray(header);struct.pack_into('<QQ',backup,24,layout['backup'],1);struct.pack_into('<Q',backup,72,layout['backup']-table_sectors);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]));return bytes(table),bytes(header),bytes(backup)
 def validate_plan_layout(plan,source_layout,target_layout):
  existing=target_layout['parts'];old_guids={p['guid'] for p in existing};old_indices={p['index'] for p in existing};by={p['name']:p for p in source_layout['parts']};new=plan['new_partitions']
  require(len(new)==len(by) and {p['source_name'] for p in new}==set(by),'Plan does not cover the source profile')
@@ -166,7 +169,28 @@ class Writer:
  def write(self,offset,data):
   require(any(p['offset']<=offset and offset+len(data)<=p['offset']+p['bytes'] for p in self.parts),'Write escaped planned free-space partitions')
   write_all(self.fd,data,offset)
-def prepare_payloads(plan,log,assets):
+
+def copy_partition(source_fd,destination_fd,writer,source_path,target_path,partition,local_path=None):
+ local=pathlib.Path(local_path) if local_path is not None else None
+ size=local.stat().st_size if local else partition['source_bytes']
+ require(0<size<=partition['bytes'],'Partition source size exceeds its planned destination')
+ fd=os.open(local,os.O_RDONLY) if local else source_fd
+ source_offset=0 if local else partition['source_offset']
+ digest=hashlib.sha256()
+ try:
+  for position in range(0,size,4*MiB):
+   length=min(4*MiB,size-position)
+   block=os.pread(fd,length,source_offset+position)
+   require(len(block)==length,f'{source_path} short read in {partition["name"]}')
+   digest.update(block)
+   writer.write(partition['offset']+position,block)
+ finally:
+  if local:os.close(fd)
+ os.fsync(destination_fd)
+ expected=digest.hexdigest()
+ require(sha_range(target_path,partition['offset'],size)==expected,'Copy readback failed: '+partition['name'])
+ return expected
+def prepare_payloads(plan,log,assets,source_layout=None):
  source=plan['source']['path'];by={p['source_name']:p for p in plan['new_partitions']};efi=by['EFI-SYSTEM'];scratch=pathlib.Path(tempfile.mkdtemp(prefix='gbrunch-payload-'));fat=scratch/'target-efi.fat'
  with open(source,'rb') as f,open(fat,'wb') as o:f.seek(efi['source_offset']);o.write(f.read(efi['source_bytes']))
  if not plan['fixture']:
@@ -175,7 +199,8 @@ def prepare_payloads(plan,log,assets):
  cfg=subprocess.check_output(['mcopy','-i',str(fat),'::/EFI/GBRUNCH/grub.cfg','-'],stderr=None).decode()
  matches=re.findall(r'^\s*linux\s+/EFI/GBRUNCH/kernel\s+(.+)$',cfg,re.M);require(len(matches)==1,'Source EFI must have one known Android kernel command line')
  cmd=matches[0];require('androidboot.init_rc=/oem/init.gbrunch.rc' in cmd,'Not a GBRUNCH boot configuration')
- old=next(p for p in read_layout(source)['parts'] if p['name']=='boot_a')['guid'];new=by['boot_a']['guid'];require('androidboot.boot_part_uuid='+old in cmd,'Source boot UUID does not match source GPT')
+ source_layout=read_layout(source) if source_layout is None else source_layout
+ old=next(p for p in source_layout['parts'] if p['name']=='boot_a')['guid'];new=by['boot_a']['guid'];require('androidboot.boot_part_uuid='+old in cmd,'Source boot UUID does not match source GPT')
  cmd=cmd.replace('androidboot.boot_part_uuid='+old,'androidboot.boot_part_uuid='+new)
  require(assets.joinpath('internal-BOOTX64.EFI').is_file(),'Internal GRUB loader asset missing')
  # Separate FAT label and a separate EFI partition; Windows ESP never receives writes.
@@ -205,7 +230,7 @@ def apply_plan(plan,log,assets,confirmation,fixture=False,fault=None):
  require(sha_range(source,next(p['offset'] for p in sl['parts'] if p['name']=='GBRUNCH'),64*MiB)==COMPAT_HASH,'Source V7 changed')
  (log/'original-primary.bin').write_bytes(tl['mbr']+tl['header']+tl['table']);(log/'original-backup.bin').write_bytes(tl['tail']);os.sync()
  state=dict(phase='preparing boot files',gpt_committed=False,windows_partitions_untouched=True,source_readonly=True);save(log,'status.json',state)
- try:payloads=prepare_payloads(plan,log,assets)
+ try:payloads=prepare_payloads(plan,log,assets,sl)
  except Exception as exc:
   state.update(phase='failed before installation writes',error=repr(exc));save(log,'status.json',state);raise
  state=dict(phase='writing unallocated space',gpt_committed=False,windows_partitions_untouched=True,source_readonly=True);save(log,'status.json',state)
@@ -219,13 +244,8 @@ def apply_plan(plan,log,assets,confirmation,fixture=False,fault=None):
   for p in plan['new_partitions']:
    if p['source_name']=='userdata':continue
    print('Copying and verifying '+p['name'],flush=True)
-   local=payloads.get(p['source_name']);size=local.stat().st_size if local else p['source_bytes'];fd=os.open(local,os.O_RDONLY) if local else src;offset=0 if local else p['source_offset'];h=hashlib.sha256()
-   try:
-    for pos in range(0,size,4*MiB):
-     b=os.pread(fd,min(4*MiB,size-pos),offset+pos);require(bool(b),'Source short read');h.update(b);writer.write(p['offset']+pos,b)
-   finally:
-    if local:os.close(fd)
-   os.fsync(dst);require(sha_range(target,p['offset'],size)==h.hexdigest(),'Copy readback failed: '+p['name'])
+   local=payloads.get(p['source_name'])
+   copy_partition(src,dst,writer,source,target,p,local)
    state['last_verified_partition']=p['name'];save(log,'status.json',state)
    if fault=='copy':raise RuntimeError('Injected copy failure')
   user=next(p for p in plan['new_partitions'] if p['name']=='userdata')
