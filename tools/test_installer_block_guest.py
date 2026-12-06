@@ -2,6 +2,27 @@
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
 import pathlib,json,hashlib,fcntl,struct
 import dualboot_installer as m
+import inspect_recovery
+
+def verify_cpio_path_guard():
+    def entry(name, payload):
+        encoded=name.encode()+b"\0"
+        fields=[1,0o100644,0,0,1,0,len(payload),0,0,0,0,len(encoded),0]
+        header=b"070701"+b"".join(f"{value:08x}".encode() for value in fields)
+        record=header+encoded
+        record+=bytes((-len(record))%4)
+        record+=payload
+        record+=bytes((-len(record))%4)
+        return record
+    with tempfile.TemporaryDirectory(prefix="gbrunch-cpio-guard-") as td:
+        try:
+            inspect_recovery.extract_cpio(entry("../escape",b"x"),pathlib.Path(td))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Path-traversal CPIO entry was accepted")
+
+verify_cpio_path_guard()
 import os
 import tempfile,uuid
 
