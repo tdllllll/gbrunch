@@ -6,9 +6,9 @@ vendor/ramdisk stay local. The default entry is HP/QEMU-gated; other hardware re
 """
 import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile,urllib.request,uuid,zipfile,zlib
 from inspect_recovery import decompress,align,u32
-from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index,require
+from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index,require,sha_file
 from googlebook_boot_menu import render as render_boot_menu
-from assemble_external_lab import URL,ZIP_HASH,RAW_HASH,sha
+from assemble_external_lab import URL,ZIP_HASH,RAW_HASH
 
 def run(*args,**kwargs):return subprocess.run([str(a) for a in args],check=True,**kwargs)
 
@@ -71,7 +71,7 @@ def recovery(a):
         if not z.exists():
             part=z.with_suffix('.download');print('Downloading official recovery:',URL,flush=True)
             urllib.request.urlretrieve(URL,part);part.rename(z)
-        if sha(z)!=ZIP_HASH:raise ValueError('Official ZIP hash mismatch')
+        if sha_file(z)!=ZIP_HASH:raise ValueError('Official ZIP hash mismatch')
         base=a.cache/'ruby-recovery.raw'
         if not base.exists():
             part=base.with_suffix('.extracting')
@@ -86,7 +86,7 @@ def recovery(a):
             part.rename(base)
     print('Verifying official raw recovery (~19 GB read)...',flush=True)
     require(base.is_file() and not str(base).startswith('/dev/'),'Recovery input must be a regular local file')
-    if sha(base)!=RAW_HASH:raise ValueError('Official raw recovery hash mismatch')
+    if sha_file(base)!=RAW_HASH:raise ValueError('Official raw recovery hash mismatch')
     return base
 
 def main():
@@ -103,7 +103,7 @@ def main():
         if not shutil.which(t):p.error('Missing program: '+t+' (macOS: brew install qemu mtools lz4)')
     manifest=json.loads((assets/'native-assets.json').read_text())
     for n,h in manifest['files'].items():
-        if sha(assets/n)!=h:raise ValueError('Asset hash mismatch: '+n)
+        if sha_file(assets/n)!=h:raise ValueError('Asset hash mismatch: '+n)
     a.cache.mkdir(parents=True,exist_ok=True);base=recovery(a)
     layout=read_layout(base)
     parts=layout['parts'];by={v['name']:v for v in parts}
@@ -132,7 +132,7 @@ def main():
         require(status==b'0','Local build failed; inspect .build-vm.log')
         result=json.loads(subprocess.check_output(['mcopy','-i',str(fat),'::/result.json','-']))
         vendor=w/'vendor.erofs';run('mcopy','-i',fat,'::/vendor.erofs',vendor)
-        require(sha(vendor)==result['vendor_sha256'] and vendor.stat().st_size==result['vendor_bytes'],'Vendor image hash/size differs from VM result')
+        require(sha_file(vendor)==result['vendor_sha256'] and vendor.stat().st_size==result['vendor_bytes'],'Vendor image hash/size differs from VM result')
         kernel,original_ramdisk=original_boot_parts(blobs)
         require(hashlib.sha256(kernel).hexdigest()==manifest['google_kernel_sha256'],'Original Google kernel hash mismatch')
         (w/'kernel').write_bytes(kernel)
@@ -207,7 +207,7 @@ def main():
         report={'scope':'local experimental Android image; HP interface not yet tested','physical_boot_enabled':manifest['physical_boot_enabled'],'original_raw_sha256':RAW_HASH,
                 'system_preservation':'All original GPT records retained; EFI changed only in output; original super/system/vendor bytes untouched',
                 'vendor':result,'appended_partitions':appended,'cmdline':cmd,'format':a.format,
-                'userdata_encryption':'disabled for this experiment','output_sha256':sha(out),'distribution':'local use only; do not upload this image'}
+                'userdata_encryption':'disabled for this experiment','output_sha256':sha_file(out),'distribution':'local use only; do not upload this image'}
         out.with_name(out.name+'.manifest.json').write_text(json.dumps(report,indent=2)+'\n')
     print('Prepared local experimental image:',out,flush=True)
 
