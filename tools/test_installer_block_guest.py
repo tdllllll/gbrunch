@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
-import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys
+import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
 import dualboot_installer as m
 import inspect_recovery
+import prepare_recovery
 
 def verify_cpio_path_guard():
     def entry(name, payload):
@@ -23,6 +24,24 @@ def verify_cpio_path_guard():
             raise AssertionError("Path-traversal CPIO entry was accepted")
 
 verify_cpio_path_guard()
+
+def verify_sparse_recovery_extract():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-sparse-extract-") as td:
+        root=pathlib.Path(td)
+        archive=root/"recovery.zip"
+        destination=root/"recovery.raw"
+        payload=b"A"*4096+b"\0"*(2<<20)+b"B"*4096
+        with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr("image.bin",payload)
+        expected=hashlib.sha256(payload).hexdigest()
+        result=prepare_recovery.extract_sparse_member(
+            archive,"image.bin",destination,len(payload),expected
+        )
+        assert result==expected
+        assert destination.stat().st_size==len(payload)
+        assert hashlib.sha256(destination.read_bytes()).hexdigest()==expected
+
+verify_sparse_recovery_extract()
 def verify_shared_disk_helpers():
  for entries in (128,248):
   layout={'table':bytearray(entries*128),'header':bytearray(512),'backup':8192}
