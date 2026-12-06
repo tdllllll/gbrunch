@@ -266,6 +266,8 @@ def verify_build_scripts_are_import_safe():
 verify_build_scripts_are_import_safe()
 
 def verify_write_critical_files_do_not_use_assert():
+    import ast
+
     critical = [
         "tools/inspect_recovery.py",
         "tools/prepare_recovery.py",
@@ -282,14 +284,20 @@ def verify_write_critical_files_do_not_use_assert():
         "toolkit/live/root/opt/gbrunch/storage.py",
         "toolkit/live/root/opt/gbrunch/trial.py",
     ]
+    offenders = []
     for relative in critical:
-        source=(ROOT/relative).read_text().splitlines()
-        offenders=[
-            f"{relative}:{number}"
-            for number,line in enumerate(source,1)
-            if line.lstrip().startswith("assert ")
-        ]
-        check(not offenders,"Optimizer-sensitive assertions in write-critical code: "+", ".join(offenders))
+        source = (ROOT / relative).read_text()
+        tree = ast.parse(source, filename=relative)
+        offenders.extend(
+            f"{relative}:{node.lineno}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assert)
+        )
+    check(
+        not offenders,
+        "Optimizer-sensitive assert statements in write-critical code: "
+        + ", ".join(offenders),
+    )
 
 verify_write_critical_files_do_not_use_assert()
 
