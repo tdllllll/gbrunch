@@ -6,18 +6,13 @@ Google partitions retain their exact extents and bytes, except the EFI partition
 in the new image view. The original downloaded recovery is never written.
 """
 import argparse, gzip, hashlib, json, pathlib, shutil, struct, subprocess
-import tempfile, urllib.request, uuid, zipfile, zlib
-from inspect_recovery import boot, gpt
+import tempfile, urllib.request, zipfile
+from dualboot_installer import read_layout, gpt_payload, next_free_gpt_index, sha_file, require
+from inspect_recovery import boot
 
 URL='https://dl.google.com/device/recovery/ruby-user/16452207/recovery.zip'
 ZIP_HASH='3c4dc7f636f29a1207e71d001fd2864aa20ce8354faecd2ef1ae47582b977f6c'
 RAW_HASH='4f4490415d4db0721fa99ad10abd64b1b05c284b6c0e413907da948561de8c9e'
-
-def sha(path):
-    h=hashlib.sha256()
-    with path.open('rb') as f:
-        for b in iter(lambda:f.read(8<<20),b''):h.update(b)
-    return h.hexdigest()
 
 def run(*args): subprocess.run([str(x) for x in args],check=True)
 
@@ -47,7 +42,7 @@ def main():
         if not shutil.which(t):p.error('Missing program: '+t)
     manifest=json.loads((assets/'manifest.json').read_text())
     for name,h in manifest['files'].items():
-        if sha(assets/name)!=h:raise ValueError('Asset hash mismatch: '+name)
+        if sha_file(assets/name)!=h:raise ValueError('Asset hash mismatch: '+name)
     a.cache.mkdir(parents=True,exist_ok=True)
     if a.recovery_raw:
         base=a.recovery_raw.resolve()
@@ -57,7 +52,7 @@ def main():
             tmp=z.with_suffix('.download')
             print('Downloading official recovery (~7.8 GB):',URL,flush=True)
             urllib.request.urlretrieve(URL,tmp);tmp.rename(z)
-        if sha(z)!=ZIP_HASH:raise ValueError('Official recovery ZIP hash mismatch')
+        if sha_file(z)!=ZIP_HASH:raise ValueError('Official recovery ZIP hash mismatch')
         base=a.cache.resolve()/'ruby-recovery.raw'
         if not base.exists():
             temporary=base.with_suffix('.extracting')
@@ -71,15 +66,15 @@ def main():
                     dest.truncate()
             temporary.rename(base)
     print('Verifying original raw recovery; this reads ~19 GB.',flush=True)
-    if sha(base)!=RAW_HASH:raise ValueError('Official recovery raw hash mismatch')
+    if sha_file(base)!=RAW_HASH:raise ValueError('Official recovery raw hash mismatch')
+    layout=read_layout(base)
+    parts=layout['parts'];byname={x['name']:x for x in parts}
+    header=layout['header'];tlba,count,esz=struct.unpack_from('<QII',header,72)
+    blobs={}
     with base.open('rb') as f:
-        parts=gpt(f);byname={x['name']:x for x in parts}
-        f.seek(0);mbr=bytearray(f.read(512));header=bytearray(f.read(512))
-        tlba,count,esz=struct.unpack_from('<QII',header,72)
-        f.seek(tlba*512);table=bytearray(f.read(count*esz))
-        blobs={}
         for name in ['boot_a','init_boot_a','vendor_boot_a','vbmeta_a']:
-            x=byname[name];f.seek(x['offset']);blobs[name]=f.read(x['bytes'])
+            part=byname[name];f.seek(part['offset']);blobs[name]=f.read(part['bytes'])
+            require(len(blobs[name])==part['bytes'],'Short recovery partition read: '+name)
     with tempfile.TemporaryDirectory(prefix='gbrunch-lab-') as td:
         w=pathlib.Path(td)
         for name in ['boot_a','init_boot_a','vendor_boot_a']:boot(blobs[name],name,w)
@@ -129,18 +124,19 @@ menuentry 'UEFI firmware settings' { fwsetup }
         if fat.stat().st_size>esp['bytes']:raise ValueError('EFI template exceeds original EFI partition')
         compat=assets/'compat.ext4'
         start=(base.stat().st_size+1048575)//1048576*2048
-        end=start+compat.stat().st_size//512-1;ts=(len(table)+511)//512;last=end+ts+1
-        slot=next(i for i in range(count) if not any(table[i*esz:i*esz+16]))
-        e=bytearray(esz);e[:16]=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
-        e[16:32]=uuid.UUID('4ab7c001-7400-4bab-b412-43cbd52b9fb1').bytes_le
-        struct.pack_into('<QQQ',e,32,start,end,0);e[56:70]='GBRUNCH'.encode('utf-16le')
-        table[slot*esz:(slot+1)*esz]=e
-        struct.pack_into('<Q',header,32,last);struct.pack_into('<Q',header,48,end)
-        struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0)
-        struct.pack_into('<I',header,16,zlib.crc32(header[:struct.unpack_from('<I',header,12)[0]]))
-        bh=bytearray(header);struct.pack_into('<QQ',bh,24,last,1);struct.pack_into('<Q',bh,72,last-ts)
-        struct.pack_into('<I',bh,16,0);struct.pack_into('<I',bh,16,zlib.crc32(bh[:struct.unpack_from('<I',bh,12)[0]]))
+        compat_bytes=((compat.stat().st_size+511)//512)*512
+        end=start+compat_bytes//512-1
+        table_sectors=len(layout['table'])//512
+        last=end+table_sectors+1
+        slot=next_free_gpt_index(layout['table'],count,esz)
+        partition=dict(index=slot,name='GBRUNCH',type_guid='0fc63daf-8483-4772-8e79-3d69d8477de4',
+                       guid='4ab7c001-7400-4bab-b412-43cbd52b9fb1',
+                       offset=start*512,bytes=compat_bytes,attributes=0)
+        table,new_header,bh=gpt_payload(layout,[partition],disk_bytes=(last+1)*512)
+        mbr=bytearray(layout['mbr'])
+        require(mbr[510:512]==b'\\x55\\xaa' and mbr[450]==0xEE,'Invalid protective MBR before appending GBRUNCH')
         struct.pack_into('<I',mbr,458,min(last,0xffffffff))
+        header=new_header
         view=w/'view.qcow2'
         run('qemu-img','create','-f','qcow2','-F','raw','-b',base,view,(last+1)*512)
         for name,offset,b in [('mbr',0,mbr),('header',512,header),('table',tlba*512,table),('backup-table',(last-ts)*512,table),('backup-header',last*512,bh)]:
@@ -156,7 +152,7 @@ menuentry 'UEFI firmware settings' { fwsetup }
             'scope':'QEMU-only experimental UEFI image; no working desktop',
             'original_recovery':str(base),'original_raw_sha256':RAW_HASH,
             'preservation':'All original GPT extents/GUIDs retained; original system/vendor/super bytes untouched. EFI replaced in output view only.',
-            'output_format':a.format,'output_sha256':sha(out),'cmdline':cmd,
+            'output_format':a.format,'output_sha256':sha_file(out),'cmdline':cmd,
             'boot_gate':'GRUB SMBIOS manufacturer must equal QEMU; physical HP uses separate diagnostics',
             'userdata_encryption':'Disabled in VM diagnostic fstab only',
             'remaining':'Graphics, software-security VINTF/SELinux, bare-metal firmware audit and HP drivers'
