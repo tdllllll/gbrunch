@@ -53,7 +53,7 @@ def verify_shared_disk_helpers():
 
 verify_shared_disk_helpers()
 
-def make_gpt_fixture(path,entry_count,hybrid=False):
+def make_gpt_fixture(path,entry_count,hybrid=False,extra_sectors=0):
     entry_size=128
     entries=bytearray(entry_count*entry_size)
     table_sectors=len(entries)//512
@@ -87,7 +87,7 @@ def make_gpt_fixture(path,entry_count,hybrid=False):
     primary=header(1,backup_lba,2)
     backup=header(backup_lba,1,backup_table_lba)
     with path.open("wb") as image:
-        image.truncate(sectors*512)
+        image.truncate((sectors+extra_sectors)*512)
         image.seek(0);image.write(mbr)
         image.seek(512);image.write(primary)
         image.seek(1024);image.write(entries)
@@ -116,6 +116,31 @@ def verify_shared_gpt_layout():
                 image,allowed_entry_counts=(128,248),allow_hybrid_mbr=True
             )
             assert relaxed["table_sectors"]==count*128//512
+
+            if count==128:
+                make_gpt_fixture(image,count,extra_sectors=8192)
+                try:
+                    m.read_layout(image,allowed_entry_counts=(128,248))
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("ISO GPT backup at image end was accepted as whole-disk GPT")
+                iso_layout=m.read_layout(
+                    image,allowed_entry_counts=(128,248),require_backup_at_end=False
+                )
+                assert iso_layout["backup"]==8191
+                expanded=m.gpt_payload(
+                    iso_layout,
+                    [dict(index=1,type_guid="0fc63daf-8483-4772-8e79-3d69d8477de4",
+                          guid=str(uuid.uuid4()),offset=40<<20,bytes=24<<20,
+                          attributes=0,name="GBWORK")],
+                    disk_bytes=(8192+8192)*512,
+                )
+                _,primary,backup=expanded
+                new_last=8192+8192-1
+                assert struct.unpack_from("<Q",primary,32)[0]==new_last
+                assert struct.unpack_from("<Q",backup,72)[0]==new_last-iso_layout["table_sectors"]
+                make_gpt_fixture(image,count)
 
 verify_shared_gpt_layout()
 assert pathlib.Path('/sys/class/dmi/id/sys_vendor').read_text().strip()=='QEMU'

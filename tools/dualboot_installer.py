@@ -61,7 +61,7 @@ def standalone_loop_identity(path,st):
  with open(path,'rb') as f:require(struct.unpack('I',fcntl.ioctl(f,0x125e,bytes(4)))[0]==1,'Source loop must be read-only')
  require(capacity(path)==ss.st_size,'Loop must expose the complete source image')
  return dict(path=str(path),bytes=ss.st_size,rdev=st.st_rdev,sysfs=str(sys.resolve()),serial='USB-IMAGE:'+parent['serial'],usb=True,payload_identity=marker,parent_usb=parent)
-def read_layout(path,allowed_entry_counts=(128,),allow_hybrid_mbr=False):
+def read_layout(path,allowed_entry_counts=(128,),allow_hybrid_mbr=False,require_backup_at_end=True):
  """Read a checked GPT snapshot; callers retain their own media/profile policy."""
  with open(path,'rb',buffering=0) as f:
   parts=gpt(f)
@@ -73,9 +73,10 @@ def read_layout(path,allowed_entry_counts=(128,),allow_hybrid_mbr=False):
   require(table_bytes>0 and table_bytes%512==0,'GPT entry array must occupy whole sectors')
   table_sectors=table_bytes//512
   backup=struct.unpack_from('<Q',header,32)[0]
-  require((backup+1)*512==capacity(path),'GPT must already match disk size')
   stream_size=capacity(path)
   require(backup*512+512<=stream_size,'Backup GPT header exceeds disk')
+  if require_backup_at_end:
+   require((backup+1)*512==stream_size,'GPT must already match disk size')
   f.seek(backup*512);backup_header=f.read(512)
   require(len(backup_header)==512 and backup_header[:8]==b'EFI PART','Invalid backup GPT header')
   backup_table_lba,backup_count,backup_entry_size=struct.unpack_from('<QII',backup_header,72)
@@ -145,7 +146,7 @@ def make_plan(source,target,userdata_gib=32,fixture=False):
  value=dict(version=1,source=si,target=ti,source_gpt_sha256=sl['hash'],target_gpt_sha256=tl['hash'],source_compat_sha256=COMPAT_HASH,existing_partitions=tl['parts'],new_partitions=new,allocation_start=gap[0],allocation_end=cursor,required_bytes=total,userdata_gib=userdata_gib,fixture=fixture,windows_guids=windows,userdata='fresh; external Android data is preserved, not migrated',boot_order='new GBRUNCH entry appended; existing Windows priority is retained')
  value['plan_sha256']=digest(value);return value
 
-def gpt_payload(layout,new):
+def gpt_payload(layout,new,disk_bytes=None):
  table=bytearray(layout['table'])
  require(len(table)%512==0,'GPT entry table is not sector aligned')
  table_sectors=len(table)//512
@@ -153,8 +154,17 @@ def gpt_payload(layout,new):
  for p in new:
   off=(p['index']-1)*128;require(not any(table[off:off+128]),'Planned GPT slot is occupied')
   ent=bytearray(128);ent[:16]=uuid.UUID(p['type_guid']).bytes_le;ent[16:32]=uuid.UUID(p['guid']).bytes_le;struct.pack_into('<QQQ',ent,32,p['offset']//512,(p['offset']+p['bytes'])//512-1,p['attributes']);n=p['name'].encode('utf-16le');require(len(n)<=72,'Partition name too long');ent[56:56+len(n)]=n;table[off:off+128]=ent
- header=bytearray(layout['header']);struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0);struct.pack_into('<I',header,16,zlib.crc32(header[:92]))
- backup=bytearray(header);struct.pack_into('<QQ',backup,24,layout['backup'],1);struct.pack_into('<Q',backup,72,layout['backup']-table_sectors);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]));return bytes(table),bytes(header),bytes(backup)
+ backup_lba=layout['backup']
+ header=bytearray(layout['header'])
+ if disk_bytes is not None:
+  require(disk_bytes%512==0,'Disk size must be sector aligned')
+  backup_lba=disk_bytes//512-1
+  require(backup_lba>table_sectors+2,'Disk is too small for the expanded GPT')
+  struct.pack_into('<Q',header,32,backup_lba)
+  struct.pack_into('<Q',header,48,backup_lba-table_sectors-1)
+ struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0);struct.pack_into('<I',header,16,zlib.crc32(header[:92]))
+ backup=bytearray(header);struct.pack_into('<QQ',backup,24,backup_lba,1);struct.pack_into('<Q',backup,72,backup_lba-table_sectors);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]))
+ return bytes(table),bytes(header),bytes(backup)
 def validate_plan_layout(plan,source_layout,target_layout):
  existing=target_layout['parts'];old_guids={p['guid'] for p in existing};old_indices={p['index'] for p in existing};by={p['name']:p for p in source_layout['parts']};new=plan['new_partitions']
  require(len(new)==len(by) and {p['source_name'] for p in new}==set(by),'Plan does not cover the source profile')

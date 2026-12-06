@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Initialize ONLY unused space on the physical boot USB (64 GB or larger)."""
-import sys,pathlib,subprocess,json,struct,zlib,uuid,hashlib,os,fcntl,traceback,shutil
+import sys,pathlib,subprocess,json,struct,uuid,hashlib,os,fcntl,traceback,shutil
 sys.path.insert(0,'/opt/gbrunch/source')
 from inspect_recovery import gpt
-from dualboot_installer import identity,capacity,require,read_layout
+from dualboot_installer import identity,capacity,require,read_layout,gpt_payload
 G=1<<30;M=1<<20;MAGIC='GBRUNCH toolbox v0.3'
 def run(*a,**kw):return subprocess.run([str(x) for x in a],check=True,**kw)
 def digest(d):return hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest()
 def parse(path):
- layout=read_layout(path,allowed_entry_counts=(128,248),allow_hybrid_mbr=True)
+ layout=read_layout(path,allowed_entry_counts=(128,248),allow_hybrid_mbr=True,require_backup_at_end=False)
  parts=layout['parts']
  require(len(parts) in (2,3) and {p['index'] for p in parts}==set(range(1,len(parts)+1)),'Expected untouched toolbox ISO GPT')
  require(parts[0]['name']=='ISO9660' and parts[1]['name']=='Appended2' and (len(parts)==2 or parts[2]['name']=='Gap1'),'Unknown ISO partition profile')
@@ -21,12 +21,15 @@ def make_plan(path,layout,meta):
  plan=dict(disk=meta,old_gpt_sha256=layout['hash'],workspace_offset=offset,workspace_bytes=length,workspace_guid=str(uuid.uuid4()),workspace_index=slot+1,future_trial_free_bytes=size-offset-length-(layout['table_sectors']+1)*512)
  plan['plan_sha256']=digest(plan);return plan
 def tables(layout,plan):
- table=bytearray(layout['table']);ent=bytearray(128);ent[:16]=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le;ent[16:32]=uuid.UUID(plan['workspace_guid']).bytes_le;struct.pack_into('<QQQ',ent,32,plan['workspace_offset']//512,(plan['workspace_offset']+plan['workspace_bytes'])//512-1,0);n='GBWORK'.encode('utf-16le');ent[56:56+len(n)]=n;slot=plan['workspace_index']-1;table[slot*128:(slot+1)*128]=ent
- size=plan['disk']['bytes'];last=size//512-1;ts=layout['table_sectors'];h=bytearray(layout['header']);struct.pack_into('<Q',h,32,last);struct.pack_into('<Q',h,48,last-ts-1);struct.pack_into('<I',h,88,zlib.crc32(table));struct.pack_into('<I',h,16,0);struct.pack_into('<I',h,16,zlib.crc32(h[:92]));bh=bytearray(h);struct.pack_into('<QQ',bh,24,last,1);struct.pack_into('<Q',bh,72,last-ts);struct.pack_into('<I',bh,16,0);struct.pack_into('<I',bh,16,zlib.crc32(bh[:92]));mbr=bytearray(layout['mbr'])
- for i in range(4):
-  off=446+i*16
-  if mbr[off+4]==0xee:struct.pack_into('<I',mbr,off+12,min(last,0xffffffff))
- return [(last*512,bh),((last-ts)*512,table),(1024,table),(512,h),(0,mbr)]
+ entry=dict(index=plan['workspace_index'],name='GBWORK',type_guid='0fc63daf-8483-4772-8e79-3d69d8477de4',
+            guid=plan['workspace_guid'],offset=plan['workspace_offset'],bytes=plan['workspace_bytes'],attributes=0)
+ table,header,backup=gpt_payload(layout,[entry],disk_bytes=plan['disk']['bytes'])
+ last=plan['disk']['bytes']//512-1;table_sectors=layout['table_sectors'];mbr=bytearray(layout['mbr'])
+ for index in range(4):
+  offset=446+index*16
+  if mbr[offset+4]==0xee:
+   struct.pack_into('<I',mbr,offset+12,min(last,0xffffffff))
+ return [(last*512,backup),((last-table_sectors)*512,table),(1024,table),(512,header),(0,mbr)]
 def main():
  require(os.geteuid()==0,'Run via sudo')
  medium=pathlib.Path('/run/live/medium');require((medium/'GBRUNCH-TOOLBOX.txt').read_text().strip()==MAGIC,'Not running from the GBRUNCH toolbox ISO')
