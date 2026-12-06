@@ -49,19 +49,6 @@ def write_all(stream, data, description):
     return written
 
 
-def sha256_region(path, offset, length):
-    hasher = hashlib.sha256()
-    with pathlib.Path(path).open("rb", buffering=0) as stream:
-        stream.seek(offset)
-        remaining = length
-        while remaining:
-            block = stream.read(min(COPY_CHUNK, remaining))
-            require(block, "Short read while hashing userdata region.")
-            hasher.update(block)
-            remaining -= len(block)
-    return hasher.hexdigest()
-
-
 def disk_capacity():
     size_path = pathlib.Path("/sys/class/block/vdb/size")
     require(size_path.is_file(), "The isolated source disk /dev/vdb is missing.")
@@ -290,7 +277,7 @@ def validate_request():
     return request
 
 
-def inspect_userdata(parts, userdata, capacity):
+def inspect_userdata(userdata, capacity):
     before = superblock(DISK, userdata["offset"])
     require(
         before["filesystem_bytes"] <= userdata["bytes"],
@@ -411,6 +398,27 @@ def resize_copied_userdata(start, target_size):
 
 
 def build_userdata_gpt(parts, userdata, mbr, header, table, last_lba, start, target_size):
+    require(userdata["guid"] == USER_GUID and userdata["index"] == 1,
+            "Refusing to resize an unrecognized userdata partition.")
+    require(start % 512 == 0 and target_size > 0 and target_size % 512 == 0,
+            "New userdata offset and size must be sector-aligned.")
+    first_usable = struct.unpack_from("<Q", header, 40)[0]
+    last_usable = last_lba - len(table) // 512 - 1
+    new_first_lba = start // 512
+    new_last_lba = (start + target_size) // 512 - 1
+    require(
+        new_first_lba >= first_usable and new_last_lba <= last_usable,
+        "New userdata region exceeds the GPT usable LBA range.",
+    )
+    new_start = start
+    new_end = start + target_size
+    for part in parts:
+        if part["name"] == "userdata":
+            continue
+        old_start = part["offset"]
+        old_end = old_start + part["bytes"]
+        require(new_end <= old_start or new_start >= old_end,
+                f"New userdata region overlaps {part['name']}.")
     table_sectors = len(table) // 512
     require(table_sectors > 0 and len(table) % 512 == 0,
             "Invalid primary GPT entry-array length.")
@@ -538,7 +546,7 @@ def main():
         "Userdata filesystem exceeds its current GPT partition.",
     )
 
-    report = inspect_userdata(parts, userdata, capacity)
+    report = inspect_userdata(userdata, capacity)
     save("report.json", report)
 
     with loop(userdata["offset"], userdata["bytes"], True) as node:
