@@ -223,6 +223,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/build_wifi_v7.py",
         ROOT / "tools/package_compat_update.py",
         ROOT / "tools/package_userdata.py",
+        ROOT / "tools/package_installer.py",
         ROOT / "tools/bootstrap.py",
     ]
     for path in scripts:
