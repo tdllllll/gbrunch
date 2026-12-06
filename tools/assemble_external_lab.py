@@ -28,7 +28,7 @@ def append_gpt_partition(layout,name,type_guid,guid,offset,byte_count):
             "New partition offset and size must be 512-byte aligned.")
     parts=layout["parts"]
     require(
-        offset >= max(part["offset"]+part["bytes"] for part in parts),
+        offset >= max((part["offset"]+part["bytes"] for part in parts), default=0),
         "New partition must be appended after existing partitions.",
     )
     table=layout["table"]
