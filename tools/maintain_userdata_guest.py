@@ -460,8 +460,7 @@ def commit_gpt(disk_path, new_table, new_header, backup_header, new_mbr,
     primary_writes = ((1024, new_table), (512, new_header), (0, new_mbr))
 
     with pathlib.Path(disk_path).open("r+b", buffering=0) as disk:
-        # Commit the backup copy first. Do not touch the primary GPT unless
-        # both backup writes have been fully written and read back.
+        # Commit the backup copy first; verify it before replacing the primary.
         disk.seek(backup_table_offset)
         write_all(disk, new_table, "backup GPT entry array")
         disk.seek(backup_header_offset)
@@ -485,6 +484,49 @@ def commit_gpt(disk_path, new_table, new_header, backup_header, new_mbr,
             require(disk.read(len(data)) == data,
                     f"Primary GPT readback mismatch at byte offset {offset}.")
 
+
+def restore_original_gpt(disk_path, original_mbr, original_header,
+                         original_table, original_backup_header):
+    old_backup_lba = struct.unpack_from("<Q", original_backup_header, 24)[0]
+    old_backup_table_lba = struct.unpack_from("<Q", original_backup_header, 72)[0]
+    backup_table_offset = old_backup_table_lba * 512
+    backup_header_offset = old_backup_lba * 512
+
+    with pathlib.Path(disk_path).open("r+b", buffering=0) as disk:
+        disk.seek(backup_table_offset)
+        write_all(disk, original_table, "restored backup GPT entry array")
+        disk.seek(backup_header_offset)
+        write_all(disk, original_backup_header, "restored backup GPT header")
+        os.fsync(disk.fileno())
+
+        disk.seek(backup_table_offset)
+        require(disk.read(len(original_table)) == original_table,
+                "Restored backup GPT entry-array readback mismatch.")
+        disk.seek(backup_header_offset)
+        require(disk.read(len(original_backup_header)) == original_backup_header,
+                "Restored backup GPT header readback mismatch.")
+
+        for offset, data in (
+            (1024, original_table),
+            (512, original_header),
+            (0, original_mbr),
+        ):
+            disk.seek(offset)
+            write_all(disk, data, "restored primary GPT metadata")
+        os.fsync(disk.fileno())
+
+        for offset, data in (
+            (1024, original_table),
+            (512, original_header),
+            (0, original_mbr),
+        ):
+            disk.seek(offset)
+            require(disk.read(len(data)) == data,
+                    f"Restored primary GPT readback mismatch at byte offset {offset}.")
+
+    # Reparse both copies, including CRCs and protective MBR signature.
+    restored_parts, *_ = layout(disk_path)
+    return restored_parts
 
 def main():
     request = validate_request()
@@ -570,24 +612,38 @@ def main():
     report.update(phase="committing GPT", after=after)
     save("report.json", report)
 
-    commit_gpt(
-        DISK, new_table, new_header, new_backup, new_mbr, last_lba, table_sectors
-    )
-
-    new_parts, new_userdata, *_ = layout(DISK)
-    require(
-        new_userdata["offset"] == start and new_userdata["bytes"] == target_size,
-        "Committed userdata GPT geometry does not match the validated filesystem.",
-    )
-    for old_part in parts:
-        if old_part["name"] == "userdata":
-            continue
-        new_part = next(
-            (part for part in new_parts if part["index"] == old_part["index"]),
-            None,
+    try:
+        commit_gpt(
+            DISK, new_table, new_header, new_backup, new_mbr, last_lba, table_sectors
         )
-        require(new_part == old_part,
-                f"Non-userdata partition changed during GPT commit: {old_part['name']}.")
+        new_parts, new_userdata, *_ = layout(DISK)
+        require(
+            new_userdata["offset"] == start and new_userdata["bytes"] == target_size,
+            "Committed userdata GPT geometry does not match the validated filesystem.",
+        )
+        for old_part in parts:
+            if old_part["name"] == "userdata":
+                continue
+            new_part = next(
+                (part for part in new_parts if part["index"] == old_part["index"]),
+                None,
+            )
+            require(
+                new_part == old_part,
+                f"Non-userdata partition changed during GPT commit: {old_part['name']}.",
+            )
+    except Exception as commit_error:
+        try:
+            restore_original_gpt(DISK, mbr, header, table, backup_header)
+        except Exception as restore_error:
+            raise RuntimeError(
+                f"GPT commit failed ({commit_error!r}) and automatic restoration failed "
+                f"({restore_error!r}); preserve the local backups and disk."
+            ) from restore_error
+        raise RuntimeError(
+            f"GPT commit failed and the original primary/backup GPT was restored: "
+            f"{commit_error!r}"
+        ) from commit_error
 
     report["phase"] = "complete"
     save("report.json", report)
