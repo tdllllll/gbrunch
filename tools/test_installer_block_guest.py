@@ -36,7 +36,7 @@ def verify_shared_disk_helpers():
  with tempfile.TemporaryDirectory(prefix='gbrunch-copy-test-') as td:
   root=pathlib.Path(td);source=root/'source.bin';target=root/'target.bin'
   data=(b'partition-copy-check-'*500000)+b'end'
-  source.write_bytes(data)
+  source.write_bytes(b'X'*19+data)
   with target.open('wb') as f:f.truncate(16<<20)
   partition={'name':'TEST','source_offset':19,'source_bytes':len(data),
              'offset':4096,'bytes':((len(data)+(1<<20)-1)//(1<<20))*(1<<20)}
