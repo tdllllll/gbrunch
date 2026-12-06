@@ -248,6 +248,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/toolbox_source.py",
         ROOT / "tools/update_external_ssd_macos.py",
+        ROOT / "tools/maintain_userdata_guest.py",
         ROOT / "tools/build_wifi_v7.py",
         ROOT / "tools/package_compat_update.py",
         ROOT / "tools/package_userdata.py",
@@ -263,6 +264,29 @@ def verify_build_scripts_are_import_safe():
               f"{path.name} has no {entrypoint}()")
  
 verify_build_scripts_are_import_safe()
+
+def verify_write_critical_files_do_not_use_assert():
+    critical = [
+        "tools/inspect_recovery.py",
+        "tools/prepare_recovery.py",
+        "tools/dualboot_installer.py",
+        "tools/update_external_ssd_macos.py",
+        "tools/maintain_userdata_guest.py",
+        "tools/assemble_native_android.py",
+        "tools/assemble_external_lab.py",
+        "tools/prepare_cuttlefish.py",
+        "tools/stage_security.py",
+    ]
+    for relative in critical:
+        source=(ROOT/relative).read_text().splitlines()
+        offenders=[
+            f"{relative}:{number}"
+            for number,line in enumerate(source,1)
+            if line.lstrip().startswith("assert ")
+        ]
+        check(not offenders,"Optimizer-sensitive assertions in write-critical code: "+", ".join(offenders))
+
+verify_write_critical_files_do_not_use_assert()
 
 def verify_sparse_super_reader():
     import prepare_cuttlefish
