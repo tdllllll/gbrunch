@@ -29,6 +29,12 @@ VERSIONS={
         "evidence":["compat-update-v6-vm-test.json","compat-update-v6-host-test.txt","compat-v6-verified-runtime.json","graphics-v5-audit-before.txt","graphics-v5-audit-after.txt","logger-v4-failure-tests.json","compat-v6-boot-policy-checks.txt"],
         "source_extra":["graphics_client_domains.json","list_policy_attribute.c","android_persistlogs.sh","test_android_persistlogs.py","prepare_compat_runtime_view.py","download_hp_radio_firmware.py","check_policy_access.c"],
     },
+    7:{
+        "compat_source":"build/compat-wifi-v7/compat.ext4",
+        "runtime_version":6,
+        "evidence":["compat-v7-firmware-tests.json","compat-update-v7-host-test.txt","hp-v6-analysis.json"],
+        "source_extra":["build_wifi_v7.py","test_wifi_v7.py"],
+    },
 }
 COMMON_SOURCE=[
     "compat_update_guest.py","native_vendor_in_vm.py","inspect_recovery.py",
@@ -44,7 +50,8 @@ def main():
     config=VERSIONS[version]
     output=ROOT/f"build/gbrunch-compat-v{version}-kit"
     output.mkdir(exist_ok=True)
-    runtime=ROOT/f"build/compat-update-v{version}"
+    runtime_version=config.get("runtime_version",version)
+    runtime=ROOT/f"build/compat-update-v{runtime_version}"
     for name in ["linux-kernel","initrd.gz","runtime-manifest.json"]:
         shutil.copy2(runtime/name,output/name)
     shutil.copy2(ROOT/"tools/update_external_ssd_macos.py",output/"update_external_ssd_macos.py")
@@ -67,10 +74,14 @@ def main():
         {name:hashlib.sha256((output/name).read_bytes()).hexdigest() for name in assets},indent=2)+"\n")
     notes=ROOT/f"docs/compat-update-v{version}-START-HERE-MAC.txt"
     shutil.copy2(notes,output/"START-HERE-MAC.txt")
-    if version==6:
+    if version>=6:
         shutil.copy2(ROOT/"downloads/hp-radio-firmware/manifest.json",output/"radio-firmware-manifest.json")
         for name in ["LICENCE.iwlwifi_firmware","LICENCE.ibt_firmware"]:
             shutil.copy2(ROOT/"downloads/hp-radio-firmware"/name,output/"licenses"/name)
+    if version==7:
+        shutil.copy2(ROOT/"build/compat-wifi-v7/manifest.json",output/"wifi-v7-manifest.json")
+        shutil.copy2(ROOT/"downloads/hp-radio-firmware/REGDB-LICENSE",output/"licenses/REGDB-LICENSE")
+        shutil.copy2(ROOT/"build/compat-wifi-v7/manifest.json",output/"validation-v7.json")
     archive=ROOT/f"build/gbrunch-compat-v{version}-kit.tar.gz"
     with tarfile.open(archive,"w:gz") as tar:
         tar.add(output,arcname=output.name)
