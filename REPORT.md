@@ -395,7 +395,7 @@ Implemented tools and local artifacts:
 | `tools/inspect_recovery.py` | Read-only GPT/LP/boot/ramdisk extraction with checksums; both boot slots inspected |
 | `tools/inventory_modules.py`, `check_kmi.py` | Actual ELF basic/extended MODVERSIONS inventory and kernel-export comparison |
 | `tools/verify_avb.py` | Signature, boot hashes and six full Merkle-tree verifications; separate B verification |
-| `tools/bootstrap_tools.py` | Pinned Debian tools restored in private sysroots, without root/host installation |
+| `tools/bootstrap.py toolchains` | Pinned Debian tools restored in private sysroots, without root/host installation |
 | `tools/prepare_recovery.py` | Pinned official fetch, sparse extraction, inspection and verification procedure |
 | `tools/prepare_cuttlefish.py` | Official x86 donor fetch/checksum, sparse-super vendor extraction and donor payload extraction |
 | `tools/stage_security.py` | Locally staged x86 KeyMint/private crypto/Gatekeeper with hashes and activation requirements |

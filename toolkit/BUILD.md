@@ -5,7 +5,7 @@ Use a Linux Docker host with at least 12 GB RAM and 12 GB free scratch storage. 
 Fetch the pinned redistributable V7 assembly assets and GNU GRUB runtimes from this repository using Python 3.12 or newer:
 
 ```sh
-python3 tools/fetch_toolbox_assets.py
+python3 tools/bootstrap.py toolbox-assets
 ```
 
 The asset archive includes notices, provenance and rebuild helpers. It contains no Google recovery-derived binaries. The builder compiles the trial EFI loader from toolkit/build/trial-bootstrap.cfg. Assets retain their rebuild sources, manifests and license notices. Google recovery files are not needed to build the Linux ISO.
