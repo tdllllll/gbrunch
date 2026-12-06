@@ -19,7 +19,7 @@ import tarfile
 import uuid
 import zlib
 
-from dualboot_installer import gpt_payload
+from dualboot_installer import gpt_payload, next_free_gpt_index
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LOCAL_TOOLS = ROOT / "tools/local"
@@ -361,13 +361,7 @@ def read_gpt_prefix(environment, output_dir):
 
 
 def build_vendor_gpt(mbr, header, table, table_lba, entry_count, entry_size, image_size, parent_size):
-    slot = next(
-        (index for index in range(entry_count)
-         if not any(table[index * entry_size : index * entry_size + 16])),
-        None,
-    )
-    require(slot is not None, "Parent GPT has no free partition entry.")
-    require(entry_size == 128, "Only standard 128-byte GPT entries are supported.")
+    slot = next_free_gpt_index(table, entry_count, entry_size) - 1
 
     vendor_start = ((parent_size + MIB - 1) // MIB) * (MIB // SECTOR_SIZE)
     vendor_bytes = ((image_size + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE

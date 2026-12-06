@@ -5,7 +5,8 @@ Only new regular output files are accepted. Proprietary recovery and generated
 vendor/ramdisk stay local. The default entry is HP/QEMU-gated; other hardware requires explicit experimental selection.
 """
 import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile,urllib.request,uuid,zipfile,zlib
-from inspect_recovery import gpt,decompress,align,u32
+from inspect_recovery import decompress,align,u32
+from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index
 from googlebook_boot_menu import render as render_boot_menu
 from assemble_external_lab import URL,ZIP_HASH,RAW_HASH,sha
 
@@ -79,12 +80,15 @@ def main():
     for n,h in manifest['files'].items():
         if sha(assets/n)!=h:raise ValueError('Asset hash mismatch: '+n)
     a.cache.mkdir(parents=True,exist_ok=True);base=recovery(a)
+    layout=read_layout(base)
+    parts=layout['parts'];by={v['name']:v for v in parts}
+    mbr=bytearray(layout['mbr']);header=bytearray(layout['header']);table=bytearray(layout['table'])
+    tlba,count,esz=struct.unpack_from('<QII',header,72)
     with base.open('rb') as f:
-        parts=gpt(f);by={v['name']:v for v in parts};f.seek(0);mbr=bytearray(f.read(512));header=bytearray(f.read(512))
-        tlba,count,esz=struct.unpack_from('<QII',header,72);f.seek(tlba*512);table=bytearray(f.read(count*esz))
         blobs={}
         for n in ['boot_a','init_boot_a','vendor_boot_a','vbmeta_a']:
             f.seek(by[n]['offset']);blobs[n]=f.read(by[n]['bytes'])
+            if len(blobs[n])!=by[n]['bytes']:raise ValueError('Short read from recovery partition '+n)
     with tempfile.TemporaryDirectory(prefix='gbrunch-native-',dir=a.cache) as td:
         w=pathlib.Path(td);fat=w/'work.fat'
         with fat.open('xb') as f:f.truncate(1<<30)
@@ -136,18 +140,22 @@ def main():
         with logfat.open('xb') as f:f.truncate(256<<20)
         run('mformat','-i',logfat,'-F','-T','524288','-v','GBRUNCH_LOG','::')
         marker=w/'GBRUNCH-NATIVE-LOGS.txt';marker.write_text('GBRUNCH independent Android diagnostic logs\n');run('mcopy','-i',logfat,marker,'::/')
-        cursor=(base.stat().st_size+1048575)//1048576*1048576;appended=[]
+        cursor=(base.stat().st_size+1048575)//1048576*1048576
+        appended=[];new_partitions=[];reserved_slots=[]
         for n,file,guid in [('GBRUNCH',assets/'compat.ext4','4ab7c001'),('GBVENDOR',vendor,'4ab7c002'),('GBLOG',logfat,'4ab7c003')]:
-            size=(file.stat().st_size+1048575)//1048576*1048576;start=cursor//512;end=(cursor+size)//512-1
-            slot=next(i for i in range(count) if not any(table[i*esz:i*esz+16]))
-            e=bytearray(esz);e[:16]=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le;e[16:32]=uuid.UUID(guid+'-7400-4bab-b412-43cbd52b9fb1').bytes_le
-            struct.pack_into('<QQQ',e,32,start,end,0);encoded=n.encode('utf-16le');e[56:56+len(encoded)]=encoded;table[slot*esz:(slot+1)*esz]=e
-            appended.append({'name':n,'index':slot+1,'offset':cursor,'bytes':size,'file':str(file)});cursor+=size
-        ts=(len(table)+511)//512;last=cursor//512+ts;struct.pack_into('<Q',header,32,last);struct.pack_into('<Q',header,48,cursor//512-1)
-        struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0);struct.pack_into('<I',header,16,zlib.crc32(header[:92]))
-        backup=bytearray(header);struct.pack_into('<QQ',backup,24,last,1);struct.pack_into('<Q',backup,72,last-ts);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]));struct.pack_into('<I',mbr,458,min(last,0xffffffff))
-        view=w/'native.qcow2';run('qemu-img','create','-f','qcow2','-F','raw','-b',base,view,(last+1)*512)
-        patches=[('mbr',0,mbr),('header',512,header),('table',tlba*512,table),('backup-table',(last-ts)*512,table),('backup-header',last*512,backup)]
+            size=(file.stat().st_size+1048575)//1048576*1048576
+            slot=next_free_gpt_index(table,count,esz,reserved_slots);reserved_slots.append(slot)
+            new_partitions.append(dict(index=slot,name=n,type_guid='0fc63daf-8483-4772-8e79-3d69d8477de4',
+                guid=guid+'-7400-4bab-b412-43cbd52b9fb1',offset=cursor,bytes=size,attributes=0))
+            appended.append({'name':n,'index':slot,'offset':cursor,'bytes':size,'file':str(file)})
+            cursor+=size
+        table_sectors=len(table)//512
+        last=cursor//512+table_sectors
+        disk_bytes=(last+1)*512
+        table,header,backup=gpt_payload(layout,new_partitions,disk_bytes=disk_bytes)
+        mbr[458]=min(last,0xffffffff).to_bytes(4,'little')
+        view=w/'native.qcow2';run('qemu-img','create','-f','qcow2','-F','raw','-b',base,view,disk_bytes)
+        patches=[('mbr',0,mbr),('header',512,header),('table',tlba*512,table),('backup-table',(last-table_sectors)*512,table),('backup-header',last*512,backup)]
         for n,pos,b in patches:
             f=w/(n+'.bin');f.write_bytes(b);write_image(view,f,pos)
         ef=next(v for v in parts if v['type_guid']=='c12a7328-f81f-11d2-ba4b-00a0c93ec93b');assert esp.stat().st_size<=ef['bytes']

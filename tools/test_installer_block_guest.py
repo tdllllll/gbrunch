@@ -70,6 +70,14 @@ def verify_shared_disk_helpers():
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
+assert m.next_free_gpt_index(bytearray(128*128),128)==1
+assert m.next_free_gpt_index(bytearray(128*128),128,reserved=(1,2))==3
+try:
+ m.next_free_gpt_index(bytearray(128*128),128,reserved=range(1,129))
+except ValueError:
+ pass
+else:
+ raise AssertionError("Full GPT table did not fail closed")
 with tempfile.TemporaryDirectory(prefix="gbrunch-sha-file-test-") as td:
  test_file=pathlib.Path(td)/"payload.bin"
  test_file.write_bytes(b"shared-file-hash-test"*4096)

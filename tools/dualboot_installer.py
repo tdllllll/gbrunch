@@ -158,6 +158,15 @@ def make_plan(source,target,userdata_gib=32,fixture=False):
  value=dict(version=1,source=si,target=ti,source_gpt_sha256=sl['hash'],target_gpt_sha256=tl['hash'],source_compat_sha256=COMPAT_HASH,existing_partitions=tl['parts'],new_partitions=new,allocation_start=gap[0],allocation_end=cursor,required_bytes=total,userdata_gib=userdata_gib,fixture=fixture,windows_guids=windows,userdata='fresh; external Android data is preserved, not migrated',boot_order='new GBRUNCH entry appended; existing Windows priority is retained')
  value['plan_sha256']=digest(value);return value
 
+def next_free_gpt_index(table,entry_count,entry_size=128,reserved=()):
+ require(entry_size==128 and len(table)==entry_count*entry_size,'Unsupported GPT entry geometry')
+ reserved=set(reserved)
+ for index in range(entry_count):
+  number=index+1
+  if number not in reserved and not any(table[index*entry_size:index*entry_size+16]):
+   return number
+ raise ValueError('GPT has no free partition entry')
+
 def gpt_payload(layout,new,disk_bytes=None):
  table=bytearray(layout['table'])
  require(len(table)%512==0,'GPT entry table is not sector aligned')
