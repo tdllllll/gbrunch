@@ -24,7 +24,7 @@ def verify_cpio_path_guard():
 
 verify_cpio_path_guard()
 import os
-import tempfile,uuid
+import tempfile,uuid,zlib
 
 def verify_shared_disk_helpers():
  for entries in (128,248):
@@ -52,6 +52,72 @@ def verify_shared_disk_helpers():
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
+
+def make_gpt_fixture(path,entry_count,hybrid=False):
+    entry_size=128
+    entries=bytearray(entry_count*entry_size)
+    table_sectors=len(entries)//512
+    sectors=8192
+    backup_lba=sectors-1
+    backup_table_lba=backup_lba-table_sectors
+    first_usable=2+table_sectors
+    last_usable=backup_table_lba-1
+    disk_guid=uuid.uuid4().bytes_le
+
+    mbr=bytearray(512)
+    mbr[446+4]=0xee
+    struct.pack_into("<II",mbr,446+8,1,min(sectors-1,0xffffffff))
+    if hybrid:
+        mbr[462+4]=0x07
+        struct.pack_into("<II",mbr,462+8,first_usable+1,8)
+    mbr[510:512]=b"\x55\xaa"
+
+    def header(current,backup,entries_lba):
+        data=bytearray(512)
+        data[:8]=b"EFI PART"
+        struct.pack_into("<I",data,8,0x00010000)
+        struct.pack_into("<I",data,12,92)
+        struct.pack_into("<QQQQ",data,24,current,backup,first_usable,last_usable)
+        data[56:72]=disk_guid
+        struct.pack_into("<QIII",data,72,entries_lba,entry_count,entry_size,zlib.crc32(entries))
+        struct.pack_into("<I",data,16,0)
+        struct.pack_into("<I",data,16,zlib.crc32(data[:92]))
+        return data
+
+    primary=header(1,backup_lba,2)
+    backup=header(backup_lba,1,backup_table_lba)
+    with path.open("wb") as image:
+        image.truncate(sectors*512)
+        image.seek(0);image.write(mbr)
+        image.seek(512);image.write(primary)
+        image.seek(1024);image.write(entries)
+        image.seek(backup_table_lba*512);image.write(entries)
+        image.seek(backup_lba*512);image.write(backup)
+
+
+def verify_shared_gpt_layout():
+    for count in (128,248):
+        with tempfile.TemporaryDirectory(prefix="gbrunch-gpt-fixture-") as td:
+            image=pathlib.Path(td)/"disk.raw"
+            make_gpt_fixture(image,count)
+            parsed=m.read_layout(image,allowed_entry_counts=(128,248))
+            assert parsed["table_sectors"]==count*128//512
+            assert parsed["backup"]==8191
+            assert parsed["tail"][:len(parsed["table"])]==parsed["table"]
+
+            make_gpt_fixture(image,count,hybrid=True)
+            try:
+                m.read_layout(image,allowed_entry_counts=(128,248))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Hybrid MBR passed the strict internal-disk policy")
+            relaxed=m.read_layout(
+                image,allowed_entry_counts=(128,248),allow_hybrid_mbr=True
+            )
+            assert relaxed["table_sectors"]==count*128//512
+
+verify_shared_gpt_layout()
 assert pathlib.Path('/sys/class/dmi/id/sys_vendor').read_text().strip()=='QEMU'
 target='/dev/nvme0n1';meta=m.identity(target);assert meta['serial']=='GBRUNCH_TEST_BLOCK' and meta['bytes']==64*m.GiB
 sources=[]
