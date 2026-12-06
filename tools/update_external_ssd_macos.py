@@ -5,21 +5,24 @@ from maintain_external_ssd_macos import validate_disk_identity,sha256_file
 BASE_GUIDS={'GBRUNCH':'4ab7c001-7400-4bab-b412-43cbd52b9fb1','GBVENDOR':'4ab7c002-7400-4bab-b412-43cbd52b9fb1'}
 LOG_GUID='4ab7c003-7400-4bab-b412-43cbd52b9fb1'
 MiB=1<<20
+def require(condition,message):
+ if not condition:raise ValueError(message)
+
 
 def validate_targets(result,compat_bytes,vendor_bytes,version):
  parts=result['partitions'];by={p['name']:p for p in parts}
- assert len(by)==len(parts)
+ require(len(by)==len(parts),'Duplicate partition names in GPT layout')
  spans=sorted((p['offset'],p['offset']+p['bytes']) for p in parts)
- assert all(x[1]<=y[0] for x,y in zip(spans,spans[1:]))
+ require(all(x[1]<=y[0] for x,y in zip(spans,spans[1:])),'Overlapping GPT partitions')
  required=dict(BASE_GUIDS)
  if version>=6: required['GBLOG']=LOG_GUID
  for name,nbytes in [('GBRUNCH',compat_bytes),('GBVENDOR',vendor_bytes)]:
-  p=by[name];assert p['guid']==required[name] and p['offset']%MiB==0
-  assert 0<nbytes<=p['bytes'] and nbytes%512==0
+  p=by[name];require(p['guid']==required[name] and p['offset']%MiB==0,'Unexpected '+name+' partition identity or alignment')
+  require(0<nbytes<=p['bytes'] and nbytes%512==0,name+' image exceeds or misaligns its partition')
  if version>=6:
-  p=by['GBLOG'];assert p['guid']==LOG_GUID and p['offset']%MiB==0 and p['bytes']==256*MiB
- assert compat_bytes==by['GBRUNCH']['bytes']==64*MiB
- assert result['source_ssd_readonly'] is True and result['graphics_av_checks_passed'] is True
+  p=by['GBLOG'];require(p['guid']==LOG_GUID and p['offset']%MiB==0 and p['bytes']==256*MiB,'Unexpected GBLOG partition identity or geometry')
+ require(compat_bytes==by['GBRUNCH']['bytes']==64*MiB,'GBRUNCH must remain an exact 64MiB partition')
+ require(result['source_ssd_readonly'] is True and result['graphics_av_checks_passed'] is True,'Local vendor build did not pass readonly-source and graphics/AV checks')
  return {name:by[name] for name in required}
 
 def main():
@@ -47,20 +50,20 @@ def main():
   (work/'host-status.json').write_text(json.dumps(state,indent=2)+'\n')
  def read_range(name,offset,nbytes):
   dest=work/name
-  assert offset%MiB==0 or offset==0
+  require(offset%MiB==0 or offset==0,'Disk backup/read offset must be MiB-aligned')
   run('dd','if='+raw,'of='+str(dest),'bs=1m','skip='+str(offset//MiB),'count='+str(math.ceil(nbytes/MiB)),stderr=subprocess.DEVNULL)
   with dest.open('r+b') as f:f.truncate(nbytes)
   return dest
  def check_same_disk(expected_gpt):
   again=identity()
-  assert again['TotalSize']==meta['TotalSize'] and again.get('DeviceTreePath')==meta.get('DeviceTreePath'),'Disk identity changed'
+  require(again['TotalSize']==meta['TotalSize'] and again.get('DeviceTreePath')==meta.get('DeviceTreePath'),'Disk identity changed')
   primary=read_range('current-primary-gpt.bin',0,17408)
-  assert sha256_file(primary)==expected_gpt,'GPT changed during build; refusing writes'
+  require(sha256_file(primary)==expected_gpt,'GPT changed during build; refusing writes')
  def write_image(image,target):
   run('dd','if='+str(image),'of='+raw,'bs=1m','seek='+str(target['offset']//MiB),'conv=notrunc')
   run('sync')
   got=read_range('verify-'+target['name']+'.bin',target['offset'],image.stat().st_size)
-  assert sha256_file(got)==sha256_file(image),'Write verification failed: '+target['name']
+  require(sha256_file(got)==sha256_file(image),'Write verification failed: '+target['name'])
   got.unlink()
  success=False
  try:
@@ -80,10 +83,10 @@ def main():
    dest=work/name
    cp=subprocess.run([a.mcopy,'-i',str(fat),'::/'+name,str(dest)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
    if cp.returncode==0:report_files.append(dest)
-  assert vm.returncode==0 and (work/'status.txt').read_text().strip()=='0','Local vendor build failed; SSD unchanged'
+  require(vm.returncode==0 and (work/'status.txt').read_text().strip()=='0','Local vendor build failed; SSD unchanged')
   result=json.loads((work/'update-result.json').read_text());vendor=work/'vendor-local.erofs'
   run(a.mcopy,'-i',fat,'::/vendor.erofs',vendor)
-  assert vendor.stat().st_size==result['vendor_bytes'] and sha256_file(vendor)==result['vendor_sha256']
+  require(vendor.stat().st_size==result['vendor_bytes'] and sha256_file(vendor)==result['vendor_sha256'],'Local vendor image hash/size mismatch')
   compat=assets/f'gbrunch-compat-v{version}.ext4';targets=validate_targets(result,compat.stat().st_size,vendor.stat().st_size,version)
   freshlog=None
   if version>=6:
