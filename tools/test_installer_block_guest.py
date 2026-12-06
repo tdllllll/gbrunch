@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
-import pathlib,json,hashlib,fcntl,struct
+import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys
 import dualboot_installer as m
 import inspect_recovery
 
@@ -23,9 +23,6 @@ def verify_cpio_path_guard():
             raise AssertionError("Path-traversal CPIO entry was accepted")
 
 verify_cpio_path_guard()
-import os
-import tempfile,uuid,zlib
-
 def verify_shared_disk_helpers():
  for entries in (128,248):
   layout={'table':bytearray(entries*128),'header':bytearray(512),'backup':8192}
@@ -132,7 +129,7 @@ def verify_shared_gpt_layout():
                 expanded=m.gpt_payload(
                     iso_layout,
                     [dict(index=1,type_guid="0fc63daf-8483-4772-8e79-3d69d8477de4",
-                          guid=str(uuid.uuid4()),offset=40<<20,bytes=24<<20,
+                          guid=str(uuid.uuid4()),offset=1<<20,bytes=1<<20,
                           attributes=0,name="GBWORK")],
                     disk_bytes=(8192+8192)*512,
                 )
@@ -143,6 +140,10 @@ def verify_shared_gpt_layout():
                 make_gpt_fixture(image,count)
 
 verify_shared_gpt_layout()
+
+if '--helpers-only' in sys.argv:
+ print('GBRUNCH_CORE_HELPERS_PASS')
+ raise SystemExit(0)
 assert pathlib.Path('/sys/class/dmi/id/sys_vendor').read_text().strip()=='QEMU'
 target='/dev/nvme0n1';meta=m.identity(target);assert meta['serial']=='GBRUNCH_TEST_BLOCK' and meta['bytes']==64*m.GiB
 sources=[]
