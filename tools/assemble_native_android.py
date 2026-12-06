@@ -6,7 +6,7 @@ vendor/ramdisk stay local. The default entry is HP/QEMU-gated; other hardware re
 """
 import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile,urllib.request,uuid,zipfile,zlib
 from inspect_recovery import decompress,align,u32
-from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index
+from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index,require
 from googlebook_boot_menu import render as render_boot_menu
 from assemble_external_lab import URL,ZIP_HASH,RAW_HASH,sha
 
@@ -25,17 +25,42 @@ def entry(name,data,mode,inode):
     return b+bytes(-len(b)%4)+data+bytes(-len(data)%4)
 
 def original_boot_parts(blobs):
-    b=blobs['boot_a'];assert b[:8]==b'ANDROID!' and u32(b,40)==4
-    kernel=b[4096:4096+u32(b,8)]
-    ib=blobs['init_boot_a'];assert ib[:8]==b'ANDROID!' and u32(ib,40)==4
-    start=4096+align(u32(ib,8),4096);generic=decompress(ib[start:start+u32(ib,12)])
-    vb=blobs['vendor_boot_a'];assert vb[:8]==b'VNDRBOOT' and u32(vb,8)==4
-    page=u32(vb,12);start=align(u32(vb,2096),page)
-    table=start+align(u32(vb,24),page)+align(u32(vb,2100),page)
-    es=u32(vb,2120);fragments=[]
-    for i in [0,2]:
-        size,offset=struct.unpack_from('<II',vb,table+i*es)
-        fragments.append(decompress(vb[start+offset:start+offset+size]))
+    boot=blobs['boot_a']
+    require(boot[:8]==b'ANDROID!' and u32(boot,40)==4,'Unsupported boot_a header')
+    kernel_size=u32(boot,8)
+    require(4096+kernel_size<=len(boot),'boot_a kernel exceeds partition image')
+    kernel=boot[4096:4096+kernel_size]
+
+    init_boot=blobs['init_boot_a']
+    require(init_boot[:8]==b'ANDROID!' and u32(init_boot,40)==4,'Unsupported init_boot_a header')
+    init_kernel_size=u32(init_boot,8)
+    ramdisk_size=u32(init_boot,12)
+    init_ramdisk_start=4096+align(init_kernel_size,4096)
+    require(init_ramdisk_start+ramdisk_size<=len(init_boot),'init_boot_a ramdisk exceeds partition image')
+    generic=decompress(init_boot[init_ramdisk_start:init_ramdisk_start+ramdisk_size])
+
+    vendor_boot=blobs['vendor_boot_a']
+    require(vendor_boot[:8]==b'VNDRBOOT' and u32(vendor_boot,8)==4,'Unsupported vendor_boot_a header')
+    page_size=u32(vendor_boot,12)
+    require(page_size>=512 and page_size&(page_size-1)==0,'Invalid vendor boot page size')
+    platform_ramdisk_size=u32(vendor_boot,24)
+    header_size=u32(vendor_boot,2096)
+    dtb_size=u32(vendor_boot,2100)
+    require(2128<=header_size<=len(vendor_boot),'Invalid vendor boot header size')
+    ramdisk_start=align(header_size,page_size)
+    require(ramdisk_start+platform_ramdisk_size<=len(vendor_boot),'vendor_boot_a ramdisk exceeds partition image')
+    table_start=ramdisk_start+align(platform_ramdisk_size,page_size)+align(dtb_size,page_size)
+    entry_size=u32(vendor_boot,2120)
+    fragment_count=u32(vendor_boot,2116)
+    require(entry_size>=108 or fragment_count==0,'Invalid vendor ramdisk fragment table entry size')
+    require(table_start+fragment_count*entry_size<=len(vendor_boot),'Truncated vendor ramdisk fragment table')
+    fragments=[]
+    for index in (0,2):
+        require(index<fragment_count,'Required vendor ramdisk fragment is missing')
+        size,offset=struct.unpack_from('<II',vendor_boot,table_start+index*entry_size)
+        require(offset+size<=platform_ramdisk_size,'Vendor ramdisk fragment exceeds platform ramdisk')
+        fragment=vendor_boot[ramdisk_start+offset:ramdisk_start+offset+size]
+        fragments.append(decompress(fragment))
     return kernel,b''.join(fragments)+generic
 
 def recovery(a):
@@ -52,7 +77,7 @@ def recovery(a):
             part=base.with_suffix('.extracting')
             with zipfile.ZipFile(z) as archive:
                 candidates=[v for v in archive.infolist() if v.file_size==19069493760]
-                assert len(candidates)==1,'Unexpected official recovery ZIP'
+                require(len(candidates)==1,'Unexpected official recovery ZIP')
                 with archive.open(candidates[0]) as f,part.open('xb') as out:
                     for b in iter(lambda:f.read(1<<20),b''):
                         if b.strip(b'\0'):out.write(b)
@@ -60,7 +85,7 @@ def recovery(a):
                     out.truncate()
             part.rename(base)
     print('Verifying official raw recovery (~19 GB read)...',flush=True)
-    assert base.is_file() and not str(base).startswith('/dev/')
+    require(base.is_file() and not str(base).startswith('/dev/'),'Recovery input must be a regular local file')
     if sha(base)!=RAW_HASH:raise ValueError('Official raw recovery hash mismatch')
     return base
 
@@ -104,23 +129,23 @@ def main():
             '-drive',f'if=none,id=recovery,format=raw,readonly=on,file={base}','-device','virtio-blk-pci,drive=recovery']
         with out.with_name(out.name+'.build-vm.log').open('wb') as log:run(*vm,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,timeout=900)
         status=subprocess.check_output(['mcopy','-i',str(fat),'::/status.txt','-']).strip()
-        assert status==b'0','Local build failed; inspect .build-vm.log'
+        require(status==b'0','Local build failed; inspect .build-vm.log')
         result=json.loads(subprocess.check_output(['mcopy','-i',str(fat),'::/result.json','-']))
         vendor=w/'vendor.erofs';run('mcopy','-i',fat,'::/vendor.erofs',vendor)
-        assert sha(vendor)==result['vendor_sha256'] and vendor.stat().st_size==result['vendor_bytes']
+        require(sha(vendor)==result['vendor_sha256'] and vendor.stat().st_size==result['vendor_bytes'],'Vendor image hash/size differs from VM result')
         kernel,original_ramdisk=original_boot_parts(blobs)
-        assert hashlib.sha256(kernel).hexdigest()==manifest['google_kernel_sha256']
+        require(hashlib.sha256(kernel).hexdigest()==manifest['google_kernel_sha256'],'Original Google kernel hash mismatch')
         (w/'kernel').write_bytes(kernel)
         extra={};deps=[];aliases=[];modules=manifest['modules'];names={v['name']:v['file'] for v in modules}
         for v in modules:
             b=subprocess.check_output(['mcopy','-i',str(fat),'::/modules/'+v['file'],'-'])
-            assert hashlib.sha256(b).hexdigest()==v['sha256']
+            require(hashlib.sha256(b).hexdigest()==v['sha256'],'Kernel module hash mismatch: '+v['file'])
             extra['lib/modules/'+v['file']]=(stat.S_IFREG|0o644,b)
             d=['/lib/modules/'+names[x.replace('-','_')] for x in v['depends']]
             deps.append('/lib/modules/'+v['file']+':'+((' '+' '.join(d)) if d else ''))
             aliases.extend('alias '+x+' '+v['name'] for x in v['aliases'])
         for v in manifest['firmware']:
-            b=(assets/'firmware'/v['name']).read_bytes();assert hashlib.sha256(b).hexdigest()==v['sha256']
+            b=(assets/'firmware'/v['name']).read_bytes();require(hashlib.sha256(b).hexdigest()==v['sha256'],'Firmware hash mismatch: '+v['name'])
             extra['lib/firmware/'+v['name']]=(stat.S_IFREG|0o644,b)
         for n,b in [('modules.load','\n'.join(v['file'] for v in modules)),('modules.load.recovery','\n'.join(v['file'] for v in modules)),
                     ('modules.dep','\n'.join(deps)),('modules.alias','\n'.join(aliases)),('modules.softdep',''),('modules.options','')]:
@@ -158,7 +183,8 @@ def main():
         patches=[('mbr',0,mbr),('header',512,header),('table',tlba*512,table),('backup-table',(last-table_sectors)*512,table),('backup-header',last*512,backup)]
         for n,pos,b in patches:
             f=w/(n+'.bin');f.write_bytes(b);write_image(view,f,pos)
-        ef=next(v for v in parts if v['type_guid']=='c12a7328-f81f-11d2-ba4b-00a0c93ec93b');assert esp.stat().st_size<=ef['bytes']
+        ef=next((v for v in parts if v['type_guid']=='c12a7328-f81f-11d2-ba4b-00a0c93ec93b'),None)
+        require(ef is not None and esp.stat().st_size<=ef['bytes'],'EFI payload exceeds original EFI partition')
         for pos,file in [(ef['offset'],esp)]+[(v['offset'],pathlib.Path(v['file'])) for v in appended]:
             if file==logfat:
                 # New appended space reads as zero; skip empty FAT data clusters.
