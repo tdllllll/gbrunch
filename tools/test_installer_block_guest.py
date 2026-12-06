@@ -7,6 +7,10 @@ import prepare_recovery
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+def check(condition, message="fixture assertion failed"):
+    if not condition:
+        raise AssertionError(message)
+
 def verify_cpio_path_guard():
     def entry(name, payload):
         encoded=name.encode()+b"\0"
@@ -39,9 +43,9 @@ def verify_sparse_recovery_extract():
         result=prepare_recovery.extract_sparse_member(
             archive,"image.bin",destination,len(payload),expected
         )
-        assert result==expected
-        assert destination.stat().st_size==len(payload)
-        assert hashlib.sha256(destination.read_bytes()).hexdigest()==expected
+        check(result==expected)
+        check(destination.stat().st_size==len(payload))
+        check(hashlib.sha256(destination.read_bytes()).hexdigest()==expected)
 
 verify_sparse_recovery_extract()
 def verify_shared_disk_helpers():
@@ -52,7 +56,7 @@ def verify_shared_disk_helpers():
         'attributes':0,'name':'GBRUNCH_TEST'}
   _,_,backup=m.gpt_payload(layout,[part])
   expected=8192-(entries*128//512)
-  assert struct.unpack_from('<Q',backup,72)[0]==expected
+  check(struct.unpack_from('<Q',backup,72)[0]==expected)
 
  with tempfile.TemporaryDirectory(prefix='gbrunch-copy-test-') as td:
   root=pathlib.Path(td);source=root/'source.bin';target=root/'target.bin'
@@ -65,13 +69,13 @@ def verify_shared_disk_helpers():
   try:
    writer=m.Writer(dst,{'new_partitions':[partition]})
    digest=m.copy_partition(src,dst,writer,source,target,partition)
-   assert digest==hashlib.sha256(data).hexdigest()
-   with target.open('rb') as f:f.seek(partition['offset']);assert f.read(len(data))==data
+   check(digest==hashlib.sha256(data).hexdigest())
+   with target.open('rb') as f:f.seek(partition['offset']);check(f.read(len(data))==data)
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
-assert m.next_free_gpt_index(bytearray(128*128),128)==1
-assert m.next_free_gpt_index(bytearray(128*128),128,reserved=(1,2))==3
+check(m.next_free_gpt_index(bytearray(128*128),128)==1)
+check(m.next_free_gpt_index(bytearray(128*128),128,reserved=(1,2))==3)
 try:
  m.next_free_gpt_index(bytearray(128*128),128,reserved=range(1,129))
 except ValueError:
@@ -81,7 +85,7 @@ else:
 with tempfile.TemporaryDirectory(prefix="gbrunch-sha-file-test-") as td:
  test_file=pathlib.Path(td)/"payload.bin"
  test_file.write_bytes(b"shared-file-hash-test"*4096)
- assert m.sha_file(test_file)==hashlib.sha256(test_file.read_bytes()).hexdigest()
+ check(m.sha_file(test_file)==hashlib.sha256(test_file.read_bytes()).hexdigest())
 
 def make_gpt_fixture(path,entry_count,hybrid=False,extra_sectors=0):
     entry_size=128
@@ -131,9 +135,9 @@ def verify_shared_gpt_layout():
             image=pathlib.Path(td)/"disk.raw"
             make_gpt_fixture(image,count)
             parsed=m.read_layout(image,allowed_entry_counts=(128,248))
-            assert parsed["table_sectors"]==count*128//512
-            assert parsed["backup"]==8191
-            assert parsed["tail"][:len(parsed["table"])]==parsed["table"]
+            check(parsed["table_sectors"]==count*128//512)
+            check(parsed["backup"]==8191)
+            check(parsed["tail"][:len(parsed["table"])]==parsed["table"])
 
             make_gpt_fixture(image,count,hybrid=True)
             try:
@@ -145,7 +149,7 @@ def verify_shared_gpt_layout():
             relaxed=m.read_layout(
                 image,allowed_entry_counts=(128,248),allow_hybrid_mbr=True
             )
-            assert relaxed["table_sectors"]==count*128//512
+            check(relaxed["table_sectors"]==count*128//512)
 
             if count==128:
                 make_gpt_fixture(image,count,extra_sectors=8192)
@@ -158,7 +162,7 @@ def verify_shared_gpt_layout():
                 iso_layout=m.read_layout(
                     image,allowed_entry_counts=(128,248),require_backup_at_end=False
                 )
-                assert iso_layout["backup"]==8191
+                check(iso_layout["backup"]==8191)
                 expanded=m.gpt_payload(
                     iso_layout,
                     [dict(index=1,type_guid="0fc63daf-8483-4772-8e79-3d69d8477de4",
@@ -168,8 +172,8 @@ def verify_shared_gpt_layout():
                 )
                 _,primary,backup=expanded
                 new_last=8192+8192-1
-                assert struct.unpack_from("<Q",primary,32)[0]==new_last
-                assert struct.unpack_from("<Q",backup,72)[0]==new_last-iso_layout["table_sectors"]
+                check(struct.unpack_from("<Q",primary,32)[0]==new_last)
+                check(struct.unpack_from("<Q",backup,72)[0]==new_last-iso_layout["table_sectors"])
                 make_gpt_fixture(image,count)
 
 verify_shared_gpt_layout()
@@ -192,17 +196,17 @@ def verify_vendor_builder_uses_shared_gpt_writer():
         new_entry=table[:128]
         first,last=struct.unpack_from("<QQ",new_entry,32)
         table_sectors=len(table)//512
-        assert first==vendor_start
-        assert last>=first
-        assert struct.unpack_from("<Q",header,48)[0]==last
-        assert backup_lba==last+table_sectors+1
-        assert struct.unpack_from("<Q",backup,72)[0]==backup_lba-table_sectors
+        check(first==vendor_start)
+        check(last>=first)
+        check(struct.unpack_from("<Q",header,48)[0]==last)
+        check(backup_lba==last+table_sectors+1)
+        check(struct.unpack_from("<Q",backup,72)[0]==backup_lba-table_sectors)
         header_copy=bytearray(header[:struct.unpack_from("<I",header,12)[0]])
         stored_header_crc=struct.unpack_from("<I",header,16)[0]
         header_copy[16:20]=bytes(4)
-        assert zlib.crc32(header_copy)==stored_header_crc
-        assert zlib.crc32(table)==struct.unpack_from("<I",header,88)[0]
-        assert struct.unpack_from("<I",mbr,458)[0]==backup_lba
+        check(zlib.crc32(header_copy)==stored_header_crc)
+        check(zlib.crc32(table)==struct.unpack_from("<I",header,88)[0])
+        check(struct.unpack_from("<I",mbr,458)[0]==backup_lba)
 
 verify_vendor_builder_uses_shared_gpt_writer()
 
@@ -216,12 +220,13 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/prepare_recovery.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
+        ROOT / "tools/bootstrap.py",
     ]
     for path in scripts:
         spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        assert callable(getattr(module, "main", None)), f"{path.name} has no main()"
+        check(callable(getattr(module, "main", None)), f"{path.name} has no main()")
  
 verify_build_scripts_are_import_safe()
 
@@ -245,9 +250,9 @@ def verify_sparse_super_reader():
         chunks=prepare_cuttlefish.read_sparse_super(image)
         with image.open("rb") as stream:
             sparse=prepare_cuttlefish.SparseSuper(stream,chunks)
-            assert sparse.read(12)==b"abcdWXYZ"+bytes(4)
+            check(sparse.read(12)==b"abcdWXYZ"+bytes(4))
             sparse.seek(4)
-            assert sparse.read(4)==b"WXYZ"
+            check(sparse.read(4)==b"WXYZ")
 
         malformed=bytearray(image_bytes)
         struct.pack_into("<I",malformed,28+8,12)
