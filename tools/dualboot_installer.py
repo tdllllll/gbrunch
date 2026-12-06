@@ -13,6 +13,18 @@ SOURCE_GUIDS={'GBRUNCH':'4ab7c001-7400-4bab-b412-43cbd52b9fb1','GBVENDOR':'4ab7c
 EXPECTED={'userdata','KERN-A','super','KERN-B','ROOT-B','KERN-C','ROOT-C','OEM','ota_recovery_a','ota_recovery_b','EFI-SYSTEM','boot_a','boot_b','vbmeta_a','vbmeta_b','metadata','init_boot_a','init_boot_b','vendor_boot_a','vendor_boot_b','pvmfw_a','pvmfw_b','misc','RWFW-A','RWFW-B','recovery_a','recovery_b','desktop_security_persist','desktop_security_storage','frp_persist','GBRUNCH','GBVENDOR','GBLOG'}
 def require(value,message):
  if not value:raise ValueError(message)
+def sha_file(path,chunk_size=4*MiB,progress=None):
+ path=pathlib.Path(path)
+ total=path.stat().st_size
+ hasher=hashlib.sha256()
+ done=0
+ with path.open('rb') as stream:
+  for block in iter(lambda:stream.read(chunk_size),b''):
+   hasher.update(block);done+=len(block)
+   if progress is not None:progress(done,total)
+ require(done==total,'File changed or truncated while hashing: '+str(path))
+ return hasher.hexdigest()
+
 def sha_range(path,offset,size):
  h=hashlib.sha256()
  with open(path,'rb',buffering=0) as f:

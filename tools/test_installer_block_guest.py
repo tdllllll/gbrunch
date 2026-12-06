@@ -68,6 +68,7 @@ def verify_shared_disk_helpers():
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
+assert m.sha_file(source)==hashlib.sha256(source.read_bytes()).hexdigest()
 
 def make_gpt_fixture(path,entry_count,hybrid=False,extra_sectors=0):
     entry_size=128
