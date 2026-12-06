@@ -87,8 +87,7 @@ def main():
             "v6_firmware_and_graphics_preserved": True,
             "new_firmware_only": True,
             "hp_tested": False,
-        },indent=2)+"\\n")
-        shutil.copy2(ROOT/"build/compat-wifi-v7/manifest.json",output/"validation-v7.json")
+        },indent=2)+"\n")
     archive=ROOT/f"build/gbrunch-compat-v{version}-kit.tar.gz"
     with tarfile.open(archive,"w:gz") as tar:
         tar.add(output,arcname=output.name)
