@@ -15,15 +15,15 @@ with tempfile.TemporaryDirectory() as td:
     write(table);parts,u,*rest=layout(f);start,length,_=plan_target(parts,rest[1],rest[3],size)
     assert start<24<<30 and start+length<last*512,'End-of-drive GPT must not consume unused space'
     try:plan_target(parts,rest[1],rest[3],32<<30)
-    except AssertionError:pass
+    except ValueError:pass
     else:raise AssertionError('Insufficient capacity accepted')
     with f.open('r+b') as out:out.seek(1024);out.write(b'X')
     try:layout(f)
-    except AssertionError:pass
+    except ValueError:pass
     else:raise AssertionError('Bad GPT CRC accepted')
     table[16:32]=bytes(16);write(table)
     try:layout(f)
-    except AssertionError:pass
+    except ValueError:pass
     else:raise AssertionError('Wrong userdata identity accepted')
 result={'normal_end_of_disk_backup_supported':True,'insufficient_space_rejected':True,'corrupt_table_rejected':True,'wrong_userdata_identity_rejected':True}
 (R/'evidence/userdata-guard-tests.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result,indent=2))
