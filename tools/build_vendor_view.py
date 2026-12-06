@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import runpy
 import shutil
 import struct
@@ -243,7 +244,7 @@ def crc32c(data):
             checksum = (checksum >> 1) ^ (
                 CRC32C_POLYNOMIAL if checksum & 1 else 0
             )
-    return checksum ^ 0xFFFFFFFF
+    return checksum
 
 
 def preserve_erofs_root_xattrs(image, block_size, root_offset, original_root):
@@ -451,7 +452,7 @@ def main():
     args = parser.parse_args()
 
     require(
-        bool(__import__("re").fullmatch(r"[A-Za-z0-9-]+", args.output_name)),
+        bool(re.fullmatch(r"[A-Za-z0-9-]+", args.output_name)),
         "Output name must contain only ASCII letters, digits and hyphens.",
     )
     output_dir = ROOT / "build" / args.output_name

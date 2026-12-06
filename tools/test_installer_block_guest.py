@@ -164,6 +164,23 @@ def verify_shared_gpt_layout():
 
 verify_shared_gpt_layout()
 
+def verify_build_scripts_are_import_safe():
+    import importlib.util
+    import tempfile
+    scripts = [
+        ROOT / "tools/build_vendor_view.py",
+        ROOT / "tools/prepare_cuttlefish.py",
+        ROOT / "tools/stage_security.py",
+        ROOT / "tools/prepare_recovery.py",
+    ]
+    for path in scripts:
+        spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert callable(getattr(module, "main", None)), f"{path.name} has no main()"
+ 
+verify_build_scripts_are_import_safe()
+
 if '--helpers-only' in sys.argv:
  print('GBRUNCH_CORE_HELPERS_PASS')
  raise SystemExit(0)
