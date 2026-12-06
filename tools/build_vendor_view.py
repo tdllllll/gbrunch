@@ -380,7 +380,7 @@ def build_vendor_gpt(mbr, header, table, table_lba, entry_count, entry_size, ima
     table[slot * entry_size : (slot + 1) * entry_size] = entry
 
     struct.pack_into("<Q", header, 32, backup_lba)
-    struct.pack_into("<Q", header, 48, vendor_start - 1)
+    struct.pack_into("<Q", header, 48, vendor_end)
     struct.pack_into("<I", header, 88, zlib.crc32(table))
     struct.pack_into("<I", header, 16, 0)
     struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
@@ -395,8 +395,8 @@ def build_vendor_gpt(mbr, header, table, table_lba, entry_count, entry_size, ima
     return vendor_start, backup_lba, bytes(mbr), bytes(header), bytes(table), bytes(backup_header), table_lba
 
 
-def write_qcow_overlay(environment, output_dir, image_fd, vendor_image, vendor_size,
-                       parent_size, memory_image, mbr, header, table, backup_header,
+def write_qcow_overlay(environment, output_dir, image_fd, vendor_image,
+                       vendor_start_sector, mbr, header, table, backup_header,
                        backup_lba, backup_table_lba, primary_table_lba):
     view = output_dir / "recovery-vendor-view.qcow2"
     require(not view.exists(), "Keep previous view for review; choose a clean owned build directory.")
@@ -435,7 +435,7 @@ def write_qcow_overlay(environment, output_dir, image_fd, vendor_image, vendor_s
         environment,
         QEMU_TOOLS / "qemu-io",
         "-f", "qcow2",
-        "-c", f"write -s {vendor_image} {vendor_size * 0 + ((parent_size + MIB - 1) // MIB) * MIB} {vendor_image.stat().st_size}",
+        "-c", f"write -s {vendor_image} {vendor_start_sector * SECTOR_SIZE} {vendor_image.stat().st_size}",
         view,
         stdout=subprocess.DEVNULL,
         pass_fds=() if image_fd is None else (image_fd,),
@@ -503,8 +503,7 @@ def main():
 
         view = write_qcow_overlay(
             environment, output_dir, image_fd, vendor_image,
-            vendor_image.stat().st_size, parent_size, args.memory_image,
-            mbr, header, table, backup_header, backup_lba,
+            vendor_start, mbr, header, table, backup_header, backup_lba,
             backup_table_lba, table_lba,
         )
 
