@@ -257,7 +257,9 @@ def verify_build_scripts_are_import_safe():
         spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        check(callable(getattr(module, "main", None)), f"{path.name} has no main()")
+        entrypoint = "local_source" if path.name == "toolbox_source.py" else "main"
+        check(callable(getattr(module, entrypoint, None)),
+              f"{path.name} has no {entrypoint}()")
  
 verify_build_scripts_are_import_safe()
 
