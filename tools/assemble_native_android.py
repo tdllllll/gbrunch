@@ -4,11 +4,11 @@
 Only new regular output files are accepted. Proprietary recovery and generated
 vendor/ramdisk stay local. The default entry is HP/QEMU-gated; other hardware requires explicit experimental selection.
 """
-import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile,urllib.request,uuid,zipfile,zlib
+import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile,uuid,zlib
 from inspect_recovery import decompress,align,u32
 from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index,require,sha_file
 from googlebook_boot_menu import render as render_boot_menu
-from assemble_external_lab import URL,ZIP_HASH,RAW_HASH
+from prepare_recovery import resolve_recovery
 
 def run(*args,**kwargs):return subprocess.run([str(a) for a in args],check=True,**kwargs)
 
@@ -64,30 +64,7 @@ def original_boot_parts(blobs):
     return kernel,b''.join(fragments)+generic
 
 def recovery(a):
-    if a.recovery_raw:
-        base=a.recovery_raw.resolve()
-    else:
-        z=a.recovery_zip.resolve() if a.recovery_zip else a.cache/'ruby-recovery.zip'
-        if not z.exists():
-            part=z.with_suffix('.download');print('Downloading official recovery:',URL,flush=True)
-            urllib.request.urlretrieve(URL,part);part.rename(z)
-        if sha_file(z)!=ZIP_HASH:raise ValueError('Official ZIP hash mismatch')
-        base=a.cache/'ruby-recovery.raw'
-        if not base.exists():
-            part=base.with_suffix('.extracting')
-            with zipfile.ZipFile(z) as archive:
-                candidates=[v for v in archive.infolist() if v.file_size==19069493760]
-                require(len(candidates)==1,'Unexpected official recovery ZIP')
-                with archive.open(candidates[0]) as f,part.open('xb') as out:
-                    for b in iter(lambda:f.read(1<<20),b''):
-                        if b.strip(b'\0'):out.write(b)
-                        else:out.seek(len(b),1)
-                    out.truncate()
-            part.rename(base)
-    print('Verifying official raw recovery (~19 GB read)...',flush=True)
-    require(base.is_file() and not str(base).startswith('/dev/'),'Recovery input must be a regular local file')
-    if sha_file(base)!=RAW_HASH:raise ValueError('Official raw recovery hash mismatch')
-    return base
+    return resolve_recovery(a.recovery_raw,a.recovery_zip,a.cache)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -204,7 +181,7 @@ def main():
             run('qemu-img','rebase','-u','-f','qcow2','-F','raw',
                 '-b',os.path.relpath(base,out.parent),out)
         for v in appended:v.pop('file')
-        report={'scope':'local experimental Android image; HP interface not yet tested','physical_boot_enabled':manifest['physical_boot_enabled'],'original_raw_sha256':RAW_HASH,
+        report={'scope':'local experimental Android image; HP interface not yet tested','physical_boot_enabled':manifest['physical_boot_enabled'],'original_raw_sha256':sha_file(base),
                 'system_preservation':'All original GPT records retained; EFI changed only in output; original super/system/vendor bytes untouched',
                 'vendor':result,'appended_partitions':appended,'cmdline':cmd,'format':a.format,
                 'userdata_encryption':'disabled for this experiment','output_sha256':sha_file(out),'distribution':'local use only; do not upload this image'}

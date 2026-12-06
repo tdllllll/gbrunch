@@ -116,6 +116,31 @@ def download_recovery(lock, image, zip_path, raw_path):
     require(sha256_file(raw_path) == image["sha256"], "Raw recovery SHA256 mismatch.")
 
 
+def verify_raw_recovery(raw_path, image):
+    raw_path = pathlib.Path(raw_path)
+    require(
+        raw_path.is_file() and not raw_path.is_symlink(),
+        "Recovery input must be a regular, non-symlink file.",
+    )
+    require(raw_path.stat().st_size == image["bytes"], "Raw recovery size mismatch.")
+    require(sha256_file(raw_path) == image["sha256"], "Raw recovery SHA256 mismatch.")
+    return raw_path.resolve()
+
+
+def resolve_recovery(raw_path=None, zip_path=None, cache_dir=None):
+    """Return a verified raw recovery, downloading and extracting it when needed."""
+    lock, image = load_lock()
+    if raw_path is not None:
+        return verify_raw_recovery(raw_path, image)
+
+    cache = pathlib.Path(cache_dir) if cache_dir is not None else ROOT / "downloads"
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = pathlib.Path(zip_path) if zip_path is not None else cache / "ruby-recovery.zip"
+    raw = cache / "ruby-recovery.raw"
+    download_recovery(lock, image, archive, raw)
+    return raw
+
+
 def inspect_recovery(raw_path):
     require(raw_path.is_file(), "Verified raw recovery is missing; run with --download first.")
 

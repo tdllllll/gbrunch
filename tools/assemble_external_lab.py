@@ -6,13 +6,11 @@ Google partitions retain their exact extents and bytes, except the EFI partition
 in the new image view. The original downloaded recovery is never written.
 """
 import argparse, gzip, hashlib, json, pathlib, shutil, struct, subprocess
-import tempfile, urllib.request, zipfile
+import tempfile
 from dualboot_installer import read_layout, gpt_payload, next_free_gpt_index, sha_file, require
 from inspect_recovery import boot
+from prepare_recovery import resolve_recovery
 
-URL='https://dl.google.com/device/recovery/ruby-user/16452207/recovery.zip'
-ZIP_HASH='3c4dc7f636f29a1207e71d001fd2864aa20ce8354faecd2ef1ae47582b977f6c'
-RAW_HASH='4f4490415d4db0721fa99ad10abd64b1b05c284b6c0e413907da948561de8c9e'
 
 def run(*args): subprocess.run([str(x) for x in args],check=True)
 
@@ -44,29 +42,7 @@ def main():
     for name,h in manifest['files'].items():
         if sha_file(assets/name)!=h:raise ValueError('Asset hash mismatch: '+name)
     a.cache.mkdir(parents=True,exist_ok=True)
-    if a.recovery_raw:
-        base=a.recovery_raw.resolve()
-    else:
-        z=a.recovery_zip.resolve() if a.recovery_zip else a.cache.resolve()/'ruby-recovery.zip'
-        if not z.exists():
-            tmp=z.with_suffix('.download')
-            print('Downloading official recovery (~7.8 GB):',URL,flush=True)
-            urllib.request.urlretrieve(URL,tmp);tmp.rename(z)
-        if sha_file(z)!=ZIP_HASH:raise ValueError('Official recovery ZIP hash mismatch')
-        base=a.cache.resolve()/'ruby-recovery.raw'
-        if not base.exists():
-            temporary=base.with_suffix('.extracting')
-            with zipfile.ZipFile(z) as archive:
-                candidates=[x for x in archive.infolist() if x.file_size==19069493760]
-                if len(candidates)!=1:raise ValueError('Unexpected recovery ZIP layout')
-                with archive.open(candidates[0]) as f,temporary.open('xb') as dest:
-                    for b in iter(lambda:f.read(1<<20),b''):
-                        if b.strip(b'\0'):dest.write(b)
-                        else:dest.seek(len(b),1)
-                    dest.truncate()
-            temporary.rename(base)
-    print('Verifying original raw recovery; this reads ~19 GB.',flush=True)
-    if sha_file(base)!=RAW_HASH:raise ValueError('Official recovery raw hash mismatch')
+    base=resolve_recovery(a.recovery_raw,a.recovery_zip,a.cache)
     layout=read_layout(base)
     parts=layout['parts'];byname={x['name']:x for x in parts}
     header=layout['header'];tlba,count,esz=struct.unpack_from('<QII',header,72)
@@ -150,7 +126,7 @@ menuentry 'UEFI firmware settings' { fwsetup }
         else:shutil.copyfile(view,out)
         out.with_name(out.name+'.manifest.json').write_text(json.dumps({
             'scope':'QEMU-only experimental UEFI image; no working desktop',
-            'original_recovery':str(base),'original_raw_sha256':RAW_HASH,
+            'original_recovery':str(base),'original_raw_sha256':sha_file(base),
             'preservation':'All original GPT extents/GUIDs retained; original system/vendor/super bytes untouched. EFI replaced in output view only.',
             'output_format':a.format,'output_sha256':sha_file(out),'cmdline':cmd,
             'boot_gate':'GRUB SMBIOS manufacturer must equal QEMU; physical HP uses separate diagnostics',
