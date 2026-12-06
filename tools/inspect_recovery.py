@@ -154,7 +154,7 @@ def liblp(stream, base):
             continue
 
         header_size = u32(metadata, 8)
-        require(80 <= header_size <= slot_size, "Invalid liblp metadata header size")
+        require(128 <= header_size <= slot_size, "Invalid liblp metadata header size")
         table_bytes = u32(metadata, 44)
         require(header_size + table_bytes <= slot_size, "liblp tables exceed metadata slot")
 
@@ -170,7 +170,7 @@ def liblp(stream, base):
         group_offset, group_count, group_size = struct.unpack_from("<III", metadata, 104)
         device_offset, device_count, device_size = struct.unpack_from("<III", metadata, 116)
 
-        _check_table_range(partition_offset, partition_count, partition_size, table_bytes, "partition", 48)
+        _check_table_range(partition_offset, partition_count, partition_size, table_bytes, "partition", 52)
         _check_table_range(extent_offset, extent_count, extent_size, table_bytes, "extent", 24)
         _check_table_range(group_offset, group_count, group_size, table_bytes, "group", 48)
         _check_table_range(device_offset, device_count, device_size, table_bytes, "block-device", 64)
@@ -312,9 +312,17 @@ def extract_cpio(data, output):
         row = dict(name=name, mode=oct(mode), uid=uid, gid=gid, mtime=mtime, bytes=size)
         file_type = mode & 0o170000
         if file_type == 0o100000:
-            destination = output / relative_path
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination_parent = output
+            for component in relative_path.parts[:-1]:
+                destination_parent = destination_parent / component
+                require(not destination_parent.is_symlink(), f"Refusing symlinked CPIO directory: {destination_parent}")
+                destination_parent.mkdir(exist_ok=True)
+            destination = destination_parent / relative_path.name
             require(not destination.is_symlink(), f"Refusing to overwrite symlink: {destination}")
+            require(
+                destination.parent.resolve().is_relative_to(output.resolve()),
+                f"CPIO destination escapes output directory: {destination}",
+            )
             destination.write_bytes(file_data)
             row["sha256"] = digest(file_data)
         elif file_type == 0o120000:
@@ -334,9 +342,11 @@ def boot(data, name, output):
         return {"file": filename, "bytes": len(payload), "sha256": digest(payload)}
 
     if data[:8] == b"ANDROID!":
-        require(len(data) >= 1584, "Truncated Android boot image header")
+        require(len(data) >= 1580, "Truncated Android boot image header")
         version = u32(data, 40)
         require(version in (3, 4), f"Unsupported Android boot header version: {version}")
+        if version == 4:
+            require(len(data) >= 1584, "Truncated Android boot v4 signature-size field")
         kernel_size, ramdisk_size = struct.unpack_from("<II", data, 8)
         header_size = u32(data, 20)
         kernel_start = 4096
@@ -368,6 +378,7 @@ def boot(data, name, output):
         require(version in (3, 4), f"Unsupported vendor boot header version: {version}")
         require(page_size >= 512 and page_size & (page_size - 1) == 0, "Invalid vendor boot page size")
         ramdisk_size, header_size, dtb_size = u32(data, 24), u32(data, 2096), u32(data, 2100)
+        require(2128 <= header_size <= len(data), "Invalid vendor boot header size")
         ramdisk_start = align(header_size, page_size)
         dtb_start = ramdisk_start + align(ramdisk_size, page_size)
         require(ramdisk_start + ramdisk_size <= len(data), "Vendor ramdisk exceeds image")
