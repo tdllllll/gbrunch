@@ -220,6 +220,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/prepare_recovery.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
+        ROOT / "tools/toolbox_source.py",
         ROOT / "tools/build_wifi_v7.py",
         ROOT / "tools/package_compat_update.py",
         ROOT / "tools/package_userdata.py",
