@@ -178,6 +178,7 @@ def main():
         last=cursor//512+table_sectors
         disk_bytes=(last+1)*512
         table,header,backup=gpt_payload(layout,new_partitions,disk_bytes=disk_bytes)
+        require(mbr[510:512]==b'\\x55\\xaa' and mbr[450]==0xEE,'Invalid protective MBR before GPT expansion')
         mbr[458]=min(last,0xffffffff).to_bytes(4,'little')
         view=w/'native.qcow2';run('qemu-img','create','-f','qcow2','-F','raw','-b',base,view,disk_bytes)
         patches=[('mbr',0,mbr),('header',512,header),('table',tlba*512,table),('backup-table',(last-table_sectors)*512,table),('backup-header',last*512,backup)]
