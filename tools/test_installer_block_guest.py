@@ -166,6 +166,38 @@ def verify_shared_gpt_layout():
 
 verify_shared_gpt_layout()
 
+def verify_vendor_builder_uses_shared_gpt_writer():
+    import importlib.util
+    builder_path=ROOT/"tools/build_vendor_view.py"
+    spec=importlib.util.spec_from_file_location("gbrunch_vendor_builder",builder_path)
+    builder=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-vendor-gpt-") as td:
+        image=pathlib.Path(td)/"parent.raw"
+        make_gpt_fixture(image,128)
+        old=m.read_layout(image)
+        vendor_start,backup_lba,mbr,header,table,backup,table_lba=builder.build_vendor_gpt(
+            bytearray(old["mbr"]),bytearray(old["header"]),bytearray(old["table"]),
+            2,128,128,2<<20,image.stat().st_size
+        )
+        new_entry=table[:128]
+        first,last=struct.unpack_from("<QQ",new_entry,32)
+        table_sectors=len(table)//512
+        assert first==vendor_start
+        assert last>=first
+        assert struct.unpack_from("<Q",header,48)[0]==last
+        assert backup_lba==last+table_sectors+1
+        assert struct.unpack_from("<Q",backup,72)[0]==backup_lba-table_sectors
+        header_copy=bytearray(header[:struct.unpack_from("<I",header,12)[0]])
+        stored_header_crc=struct.unpack_from("<I",header,16)[0]
+        header_copy[16:20]=bytes(4)
+        assert zlib.crc32(header_copy)==stored_header_crc
+        assert zlib.crc32(table)==struct.unpack_from("<I",header,88)[0]
+        assert struct.unpack_from("<I",mbr,458)[0]==backup_lba
+
+verify_vendor_builder_uses_shared_gpt_writer()
+
 def verify_build_scripts_are_import_safe():
     import importlib.util
     import tempfile
