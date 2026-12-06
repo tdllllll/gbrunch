@@ -202,7 +202,6 @@ def dependency_closure(modules, roots):
             return
         require(name in modules, "Missing original kernel module dependency: " + name)
         module = modules[name]
-        require(module.get("elf_machine") == 62, "Non-x86-64 module in Xe dependency closure: " + name)
         selected[name] = module
         depends = next(
             (entry[8:] for entry in module["modinfo"] if entry.startswith("depends=")),
@@ -238,6 +237,20 @@ def bootstrap_original_xe():
         module = selected[name]
         source = ROOT / "extracted/ruby" / module["file"]
         destination = staged_modules / source.name
+        require(source.is_file(), f"Original kernel module is missing: {source}")
+        compressed = source.read_bytes()
+        module_bytes = lzma.decompress(compressed) if compressed.startswith(b"\\xfd7zXZ\\x00") else compressed
+        require(
+            len(module_bytes) >= 20
+            and module_bytes[:4] == b"\\x7fELF"
+            and module_bytes[4] == 2
+            and struct.unpack_from("<H", module_bytes, 18)[0] == 62,
+            f"Module is not an x86-64 ELF object: {name}",
+        )
+        require(
+            hashlib.sha256(module_bytes).hexdigest() == module["sha256"],
+            f"Original kernel module SHA256 mismatch: {name}",
+        )
         for symbol, crc in module["symbol_crcs"].items():
             if symbol in core_symbols:
                 require(
@@ -251,6 +264,8 @@ def bootstrap_original_xe():
                 "file": destination.name,
                 "source": module["file"],
                 "sha256": sha256_file(destination),
+                "uncompressed_sha256": hashlib.sha256(module_bytes).hexdigest(),
+                "elf_machine": "x86_64",
                 "signed": module["signed"],
                 "vermagic": next(
                     item for item in module["modinfo"] if item.startswith("vermagic=")
