@@ -23,6 +23,46 @@ def cpio_file(name,data,inode):
     t=b'070701'+b''.join(f'{v:08x}'.encode() for v in fields)+n
     return b+t+bytes(-len(t)%4)
 
+def append_gpt_partition(layout,name,type_guid,guid,offset,byte_count):
+    require(offset % 512 == 0 and byte_count > 0 and byte_count % 512 == 0,
+            "New partition offset and size must be 512-byte aligned.")
+    parts=layout["parts"]
+    require(
+        offset >= max(part["offset"]+part["bytes"] for part in parts),
+        "New partition must be appended after existing partitions.",
+    )
+    table=layout["table"]
+    entry_size=128
+    entry_count=len(table)//entry_size
+    slot=next_free_gpt_index(table,entry_count,entry_size)
+    table_sectors=len(table)//512
+    first_lba=offset//512
+    last_lba=(offset+byte_count)//512-1
+    backup_lba=last_lba+table_sectors+1
+    partition=dict(index=slot,name=name,type_guid=type_guid,guid=guid,
+                   offset=offset,bytes=byte_count,attributes=0)
+    new_table,new_header,backup_header=gpt_payload(
+        layout,[partition],disk_bytes=(backup_lba+1)*512
+    )
+
+    mbr=bytearray(layout["mbr"])
+    require(mbr[510:512]==b"\\x55\\xaa" and mbr[450]==0xEE,
+            "Invalid protective MBR before partition append.")
+    struct.pack_into("<I",mbr,458,min(backup_lba,0xFFFFFFFF))
+    return {
+        "index":slot,
+        "first_lba":first_lba,
+        "last_lba":last_lba,
+        "backup_lba":backup_lba,
+        "backup_table_lba":backup_lba-table_sectors,
+        "primary_table_lba":struct.unpack_from("<Q",layout["header"],72)[0],
+        "mbr":bytes(mbr),
+        "header":new_header,
+        "table":new_table,
+        "backup_header":backup_header,
+    }
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     src=p.add_mutually_exclusive_group(required=True)
@@ -99,26 +139,26 @@ menuentry 'UEFI firmware settings' { fwsetup }
         esp=byname['EFI-SYSTEM'] if 'EFI-SYSTEM' in byname else next(x for x in parts if x['type_guid']=='c12a7328-f81f-11d2-ba4b-00a0c93ec93b')
         if fat.stat().st_size>esp['bytes']:raise ValueError('EFI template exceeds original EFI partition')
         compat=assets/'compat.ext4'
-        start=(base.stat().st_size+1048575)//1048576*2048
+        start=((base.stat().st_size+1048575)//1048576)*1048576
         compat_bytes=((compat.stat().st_size+511)//512)*512
-        end=start+compat_bytes//512-1
-        table_sectors=len(layout['table'])//512
-        last=end+table_sectors+1
-        slot=next_free_gpt_index(layout['table'],count,esz)
-        partition=dict(index=slot,name='GBRUNCH',type_guid='0fc63daf-8483-4772-8e79-3d69d8477de4',
-                       guid='4ab7c001-7400-4bab-b412-43cbd52b9fb1',
-                       offset=start*512,bytes=compat_bytes,attributes=0)
-        table,new_header,bh=gpt_payload(layout,[partition],disk_bytes=(last+1)*512)
-        mbr=bytearray(layout['mbr'])
-        require(mbr[510:512]==b'\\x55\\xaa' and mbr[450]==0xEE,'Invalid protective MBR before appending GBRUNCH')
-        struct.pack_into('<I',mbr,458,min(last,0xffffffff))
-        header=new_header
+        gpt_update=append_gpt_partition(
+            layout,'GBRUNCH','0fc63daf-8483-4772-8e79-3d69d8477de4',
+            '4ab7c001-7400-4bab-b412-43cbd52b9fb1',start,compat_bytes
+        )
+        last=gpt_update['backup_lba']
         view=w/'view.qcow2'
         run('qemu-img','create','-f','qcow2','-F','raw','-b',base,view,(last+1)*512)
-        for name,offset,b in [('mbr',0,mbr),('header',512,header),('table',tlba*512,table),('backup-table',(last-ts)*512,table),('backup-header',last*512,bh)]:
+        patches=[
+            ('mbr',0,gpt_update['mbr']),
+            ('header',512,gpt_update['header']),
+            ('table',gpt_update['primary_table_lba']*512,gpt_update['table']),
+            ('backup-table',gpt_update['backup_table_lba']*512,gpt_update['table']),
+            ('backup-header',last*512,gpt_update['backup_header']),
+        ]
+        for name,offset,b in patches:
             patch=w/(name+'.bin');patch.write_bytes(b)
             run('qemu-io','-f','qcow2','-c',f'write -s {patch} {offset} {len(b)}',view)
-        for file,offset in [(compat,start*512),(fat,esp['offset'])]:
+        for file,offset in [(compat,start),(fat,esp['offset'])]:
             # qemu-io command filenames use an owned space-free temporary copy.
             patch=w/(file.name+'.patch');shutil.copyfile(file,patch)
             run('qemu-io','-f','qcow2','-c',f'write -s {patch} {offset} {patch.stat().st_size}',view)

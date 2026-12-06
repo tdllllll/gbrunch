@@ -210,6 +210,32 @@ def verify_vendor_builder_uses_shared_gpt_writer():
 
 verify_vendor_builder_uses_shared_gpt_writer()
 
+def verify_external_lab_partition_append():
+    import assemble_external_lab
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-external-gpt-") as td:
+        image=pathlib.Path(td)/"source.raw"
+        make_gpt_fixture(image,128)
+        layout=m.read_layout(image)
+        offset=4<<20
+        size=1<<20
+        result=assemble_external_lab.append_gpt_partition(
+            layout,"GBRUNCH","0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "4ab7c001-7400-4bab-b412-43cbd52b9fb1",offset,size
+        )
+        check(result["first_lba"]==offset//512)
+        check(result["last_lba"]==(offset+size)//512-1)
+        check(result["backup_lba"]==result["last_lba"]+len(result["table"])//512+1)
+        check(result["backup_table_lba"]==result["backup_lba"]-len(result["table"])//512)
+        check(struct.unpack_from("<I",result["mbr"],458)[0]==result["backup_lba"])
+        check(zlib.crc32(result["table"])==struct.unpack_from("<I",result["header"],88)[0])
+        backup_copy=bytearray(result["backup_header"][:92])
+        crc=struct.unpack_from("<I",backup_copy,16)[0]
+        backup_copy[16:20]=bytes(4)
+        check(zlib.crc32(backup_copy)==crc)
+
+verify_external_lab_partition_append()
+
 def verify_build_scripts_are_import_safe():
     import importlib.util
     import tempfile
