@@ -68,7 +68,10 @@ def verify_shared_disk_helpers():
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
-assert m.sha_file(source)==hashlib.sha256(source.read_bytes()).hexdigest()
+with tempfile.TemporaryDirectory(prefix="gbrunch-sha-file-test-") as td:
+ test_file=pathlib.Path(td)/"payload.bin"
+ test_file.write_bytes(b"shared-file-hash-test"*4096)
+ assert m.sha_file(test_file)==hashlib.sha256(test_file.read_bytes()).hexdigest()
 
 def make_gpt_fixture(path,entry_count,hybrid=False,extra_sectors=0):
     entry_size=128
