@@ -283,16 +283,15 @@ def verify_external_lab_asset_manifest_and_archive():
 
         written = asset_packager.write_asset_manifest(root)
         check(written == manifest)
-        archive = asset_packager.create_archive(
-            root,
-            root / "output" / "bundle.tar.gz",
-        )
+        archive_path = root.parent / (root.name + "-bundle.tar.gz")
+        archive = asset_packager.create_archive(root, archive_path)
         with tarfile.open(archive, "r:gz") as tar:
             names = set(tar.getnames())
         check(
             "gbrunch-external-lab-kit/manifest.json" in names
             and "gbrunch-external-lab-kit/compat.ext4" in names
         )
+        archive.unlink()
 
         stale_output = root / "stale-output"
         stale_output.mkdir()
