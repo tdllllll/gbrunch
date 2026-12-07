@@ -8,6 +8,7 @@ import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
 import prepare_standalone_guest as standalone_preparer
+import prepare_standalone_usb_macos as macos_usb_preparer
 import assemble_native_android as native_builder
 import build_hp_diagnostics as hp_builder
 import build_installer_usb as installer_builder
@@ -258,6 +259,70 @@ def verify_installer_plan_allocation():
 
 
 verify_installer_plan_allocation()
+
+
+def verify_macos_standalone_usb_guards():
+    valid = {
+        "WholeDisk": True,
+        "Internal": False,
+        "VirtualOrPhysical": "Physical",
+        "BusProtocol": "USB",
+        "Writable": True,
+        "DeviceBlockSize": 512,
+        "DeviceNode": "/dev/disk4",
+        "TotalSize": 32 * m.GiB,
+        "MediaName": "USB fixture",
+    }
+    check(
+        macos_usb_preparer.validate_usb_info(valid, "/dev/disk4") is valid
+    )
+
+    mutations = (
+        ("WholeDisk", False),
+        ("Internal", True),
+        ("VirtualOrPhysical", "Virtual"),
+        ("BusProtocol", "SATA"),
+        ("Writable", False),
+        ("DeviceBlockSize", 4096),
+        ("DeviceNode", "/dev/disk5"),
+        ("TotalSize", 64 * m.GiB),
+    )
+    for field, value in mutations:
+        candidate = dict(valid)
+        candidate[field] = value
+        try:
+            macos_usb_preparer.validate_usb_info(candidate, "/dev/disk4")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted unsafe USB metadata: " + field)
+
+    check(
+        macos_usb_preparer.raw_disk_path("/dev/disk4") == "/dev/rdisk4"
+    )
+    for invalid in ("/dev/disk4s1", "/dev/rdisk4", "/dev/nvme0n1"):
+        try:
+            macos_usb_preparer.raw_disk_path(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted a non-whole-disk path: " + invalid)
+
+    command = macos_usb_preparer.build_preparation_vm_command(
+        "/dev/rdisk4",
+        pathlib.Path("/tmp/work.fat"),
+        pathlib.Path("/tmp/source.qcow2"),
+    )
+    joined = " ".join(str(value) for value in command)
+    check("serial=GBRUNCH_PREP_USB" in joined)
+    check("readonly=on,file=/tmp/source.qcow2" in joined)
+    check("/dev/rdisk4" in joined)
+    check("-net none" in joined)
+    check("/dev/nvme" not in joined)
+    check("/dev/disk0" not in joined)
+
+
+verify_macos_standalone_usb_guards()
 
 
 def verify_standalone_asset_builder():
@@ -1595,6 +1660,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/prepare_recovery.py",
         ROOT / "tools/prepare_standalone_guest.py",
         ROOT / "tools/build_standalone_assets.py",
+        ROOT / "tools/prepare_standalone_usb_macos.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/build_hp_diagnostics.py",
