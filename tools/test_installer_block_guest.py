@@ -261,6 +261,49 @@ def verify_installer_plan_allocation():
 verify_installer_plan_allocation()
 
 
+def verify_external_lab_asset_manifest_and_archive():
+    import tarfile
+    import prepare_external_lab_assets as asset_packager
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-external-assets-") as td:
+        root = pathlib.Path(td)
+        (root / "BOOTX64.EFI").write_bytes(b"owned EFI")
+        (root / "compat.ext4").write_bytes(b"owned compatibility")
+        (root / "README.txt").write_text("local-only assets\n")
+        manifest = asset_packager.build_asset_manifest(root)
+        check(
+            manifest["official_recovery_zip_sha256"]
+            == asset_packager.RECOVERY_ZIP_SHA256
+        )
+        check(
+            manifest["files"]["compat.ext4"]
+            == hashlib.sha256(b"owned compatibility").hexdigest()
+        )
+        check("manifest.json" not in manifest["files"])
+
+        written = asset_packager.write_asset_manifest(root)
+        check(written == manifest)
+        archive = asset_packager.create_archive(
+            root,
+            root / "output" / "bundle.tar.gz",
+        )
+        with tarfile.open(archive, "r:gz") as tar:
+            names = set(tar.getnames())
+        check(
+            "gbrunch-external-lab-kit/manifest.json" in names
+            and "gbrunch-external-lab-kit/compat.ext4" in names
+        )
+
+        stale_output = root / "stale-output"
+        stale_output.mkdir()
+        (stale_output / "old.bin").write_bytes(b"stale")
+        reset = asset_packager.reset_output_directory(stale_output)
+        check(reset.is_dir() and not (reset / "old.bin").exists())
+
+
+verify_external_lab_asset_manifest_and_archive()
+
+
 def verify_macos_standalone_usb_guards():
     valid = {
         "WholeDisk": True,
@@ -1662,6 +1705,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/prepare_standalone_guest.py",
         ROOT / "tools/build_standalone_assets.py",
         ROOT / "tools/prepare_standalone_usb_macos.py",
+        ROOT / "tools/prepare_external_lab_assets.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/build_hp_diagnostics.py",
