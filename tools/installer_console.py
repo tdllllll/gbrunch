@@ -184,7 +184,7 @@ def execute_install(plan, session, confirmation, assets=INSTALLER_ASSETS):
     return result
 
 
-def display_completion(result, standalone, session, input_fn=input):
+def display_completion(standalone, session, input_fn=input):
     """Tell the operator how to boot and where persistent logs were stored."""
     if standalone:
         disconnect_message = "Shut down, disconnect the installer USB, and select GBRUNCH"
@@ -245,7 +245,7 @@ def main():
         return
 
     result = execute_install(plan, session, confirmation)
-    display_completion(result, standalone, session)
+    display_completion(standalone, session)
 
 
 if __name__ == "__main__":

@@ -493,7 +493,6 @@ def verify_installer_console_disk_filter():
         mapped_disk = root / "dm-0"
         mapped_disk.mkdir()
 
-        check(m.local_source if False else True)
         check(console_module.is_candidate_disk_node(whole_disk, standalone=False))
         check(not console_module.is_candidate_disk_node(partition, standalone=True))
         check(not console_module.is_candidate_disk_node(loop_disk, standalone=False))
