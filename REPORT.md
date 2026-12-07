@@ -395,7 +395,7 @@ Implemented tools and local artifacts:
 | `tools/inspect_recovery.py` | Read-only GPT/LP/boot/ramdisk extraction with checksums; both boot slots inspected |
 | `tools/inventory_modules.py`, `check_kmi.py` | Actual ELF basic/extended MODVERSIONS inventory and kernel-export comparison |
 | `tools/verify_avb.py` | Signature, boot hashes and six full Merkle-tree verifications; separate B verification |
-| `tools/bootstrap_tools.py` | Pinned Debian tools restored in private sysroots, without root/host installation |
+| `tools/bootstrap.py toolchains` | Pinned Debian tools restored in private sysroots, without root/host installation |
 | `tools/prepare_recovery.py` | Pinned official fetch, sparse extraction, inspection and verification procedure |
 | `tools/prepare_cuttlefish.py` | Official x86 donor fetch/checksum, sparse-super vendor extraction and donor payload extraction |
 | `tools/stage_security.py` | Locally staged x86 KeyMint/private crypto/Gatekeeper with hashes and activation requirements |
@@ -799,7 +799,7 @@ User reports improved graphics/scaling/responsiveness; no Wi-Fi networks. Upload
 
 Added unmodified iwlwifi-ma-b0-gf-a0.pnvm from the same pinned linux-firmware revision as V6, plus kernel.org wireless-regdb 2026.09.03 regulatory.db and detached signature. Upstream detached database signature is cryptographically verified with its provided certificate; this does not establish that the original Google/backport kernel trusts that certificate. HP testing must confirm database acceptance and scan/association. Kernel/module, V6 graphics/scale settings, main firmware, security services, policy and logger bytes remain unchanged. File-by-file extraction/hash comparisons and SELinux label checks passed, new files have vendor_firmware_file labels and root-owned 0644 permissions, and e2fsck passed.
 
-V7 reuses the V6 local build VM/request/policy byte-for-byte, and its Mac updater changes only the compatibility image filename. Four host tests passed: successful offset writes/readback, rollback after compatibility write failure, rollback after log write failure, and invalid target rejection. As before the updater backs up GBRUNCH/GBVENDOR/GBLOG; it rebuilds the same V6 vendor policy locally and refreshes log space. Original Google recovery partitions and userdata stay untouched. Release kit contains no proprietary Google system/kernel/vendor/policy binaries. Reproducible source: tools/build_wifi_v7.py, tools/test_wifi_v7.py, tools/package_wifi_v7.py. Evidence: evidence/compat-v7-firmware-tests.json, evidence/compat-update-v7-host-test.txt, evidence/compat-v7-release.json.
+V7 reuses the V6 local build VM/request/policy byte-for-byte, and its Mac updater changes only the compatibility image filename. Four host tests passed: successful offset writes/readback, rollback after compatibility write failure, rollback after log write failure, and invalid target rejection. As before the updater backs up GBRUNCH/GBVENDOR/GBLOG; it rebuilds the same V6 vendor policy locally and refreshes log space. Original Google recovery partitions and userdata stay untouched. Release kit contains no proprietary Google system/kernel/vendor/policy binaries. Reproducible source: tools/build_wifi_v7.py, tools/test_wifi_v7.py, tools/package_compat_update.py --version 7. Evidence: evidence/compat-v7-firmware-tests.json, evidence/compat-update-v7-host-test.txt, evidence/compat-v7-release.json.
 
 ## Experimental internal dual-boot installer (2026-10-10)
 

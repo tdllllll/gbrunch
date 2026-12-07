@@ -10,7 +10,7 @@ The source and evidence paths are relative to `/workspace/gbrunch`. Scripts deri
 
 ```sh
 cd /workspace/gbrunch
-python3 tools/bootstrap_tools.py
+python3 tools/bootstrap.py toolchains
 ```
 
 This restores exact package files from `tools/debs/selected.json` and the tool evidence manifests, checks SHA-256, and extracts them into `tools/local` and `tools/qemu`. It never executes Debian maintainer scripts or installs host packages. If an exact version disappears from the Debian mirror, fetch the same package from Debian's snapshot infrastructure and verify the recorded SHA-256; do not silently substitute a new version.
@@ -70,7 +70,7 @@ The process is version-pinned and reviewable; byte-identical FAT/GRUB output is 
 Stock TCG cannot execute several instructions used unconditionally by Ruby’s Panther Lake userspace. The local experimental QEMU patch adds the GFNI, 256-bit VPCLMULQDQ and AVX-VNNI forms encountered in boot. Build dependencies are restored into owned directories, without a system installation:
 
 ```sh
-python3 tools/prepare_qemu_build.py
+python3 tools/bootstrap.py qemu-build
 bash tools/build_qemu_gfni.sh
 python3 tools/run_android_probe.py --qemu patched --name android-detailed-probe --seconds 150
 ```
@@ -118,8 +118,8 @@ This contains two diagnostic boot options: a visible Debian 6.12 console/invento
 Rebuild in the Linux Work environment, using the already prepared private `tools/local` sysroot, GCC and original extracted Ruby kernel/modules:
 
 ```sh
-python3 tools/prepare_hp_kernel.py
-python3 tools/prepare_hp_batch_assets.py
+python3 tools/bootstrap.py hp-kernel
+python3 tools/bootstrap.py hp-batch
 python3 tools/build_hp_diagnostics.py
 python3 tools/test_hp_diagnostics.py --mode batch
 python3 tools/test_hp_diagnostics.py --mode linux
@@ -175,7 +175,7 @@ python3 tools/build_compat_probe.py
 python3 tools/build_vendor_view.py
 python3 tools/run_android_probe.py --compat --vendor-view --qemu patched --seconds 120 --name android-vendor-labeled-config-probe
 python3 tools/analyze_android_probe.py android-vendor-labeled-config-probe
-python3 tools/prepare_original_xe.py
+python3 tools/bootstrap.py original-xe
 python3 tools/test_original_xe.py
 ```
 

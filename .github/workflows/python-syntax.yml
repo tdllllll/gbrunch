@@ -1,0 +1,36 @@
+name: Python syntax
+
+on:
+  push:
+    branches:
+      - refactor/python-consolidation
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile all Python sources
+        run: python -m compileall -q .
+      # Test domains run independently in normal and optimized Python modes.
+      # Keep the format, asset and device-preparation test domains independently runnable.
+      - name: Run disk, Recovery and installer fixtures
+        run: python tools/test_installer_block_guest.py --helpers-only
+      - name: Run asset-builder fixtures
+        run: python tools/test_asset_builders.py
+      - name: Run standalone USB and Console fixtures
+        run: python tools/test_standalone_preparation.py
+      - name: Verify all helper suites with optimized Python
+        run: |
+          python -O tools/test_installer_block_guest.py --helpers-only
+          python -O tools/test_asset_builders.py
+          python -O tools/test_standalone_preparation.py

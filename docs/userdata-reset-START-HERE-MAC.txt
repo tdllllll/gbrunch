@@ -1,15 +1,4 @@
-#!/usr/bin/env python3
-"""Package the open-source fresh-userdata maintenance VM, no Google bytes."""
-import pathlib,shutil,json,hashlib,tarfile
-R=pathlib.Path(__file__).resolve().parents[1];stage=R/'build/gbrunch-userdata-reset-kit'
-shutil.copytree(R/'build/userdata-maintenance-kit',stage,dirs_exist_ok=True)
-for name in ['linux-kernel','initrd.gz','runtime-manifest.json']:shutil.copy2(R/'build/userdata-maintenance'/name,stage/name)
-shutil.copy2(R/'tools/maintain_external_ssd_macos.py',stage/'maintain_external_ssd_macos.py')
-for name in ['maintain_external_ssd_macos.py','maintain_userdata_guest.py','build_userdata_vm.py','prepare_native_android_gpu.py','test_userdata_reset.py','test_userdata_macos_wrapper.py','test_userdata_overlay.py','package_userdata_reset.py']:shutil.copy2(R/'tools'/name,stage/'source'/name)
-hashes={name:hashlib.sha256((stage/name).read_bytes()).hexdigest() for name in ['linux-kernel','initrd.gz']}
-(stage/'asset-hashes.json').write_text(json.dumps(hashes,indent=2)+'\n')
-for name in ['userdata-reset-test.json','userdata-guard-tests.json']:shutil.copy2(R/'evidence'/name,stage/name)
-(stage/'START-HERE-MAC.txt').write_text('''GBRUNCH fresh 64GiB userdata kit
+GBRUNCH fresh 64GiB userdata kit
 
 This mode switches Android to fresh userdata (apps/settings start over). It
 formats a new 64GiB ext4 filesystem in unused SSD space. It retains the old
@@ -31,10 +20,10 @@ Extract the archive in Downloads. Open Terminal:
 
 If the 240.1GB GBRUNCH SSD is still disk21 (NOT the 1TB disk6), run:
 
-  sudo "$(command -v python3)" maintain_external_ssd_macos.py \\
-    --disk /dev/disk21 --action reset \\
-    --qemu "$(command -v qemu-system-x86_64)" \\
-    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \\
+  sudo "$(command -v python3)" maintain_external_ssd_macos.py \
+    --disk /dev/disk21 --action reset \
+    --qemu "$(command -v qemu-system-x86_64)" \
+    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \
     --work "$HOME/Downloads/gbrunch-data-reset-3"
 
 Use a NEW work-directory name if you have already attempted this run. Keep the
@@ -76,7 +65,3 @@ GPT commit. Actual macOS reset is not tested in Work. The Mac raw-device interfa
 uses the same auto-detected protocol as your successful initial inspection; the
 separate diagnostic protocol is corrected to host_device for macOS raw devices.
 Source, licenses, package provenance and validation results are bundled.
-''')
-archive=R/'build/gbrunch-userdata-reset-kit.tar.gz'
-with tarfile.open(archive,'w:gz') as tar:tar.add(stage,arcname=stage.name)
-print(hashlib.sha256(archive.read_bytes()).hexdigest(),archive.stat().st_size)

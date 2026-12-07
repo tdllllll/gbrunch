@@ -1,89 +1,530 @@
 #!/usr/bin/env python3
-"""Local-only independent vendor experiment; original recovery/system bytes stay untouched.
-Never package/distribute the generated proprietary vendor view. QEMU snapshots only.
+"""Build a local-only independent vendor view without changing the source recovery.
+
+The generated vendor image contains recovery-derived proprietary bytes. Keep it
+local; never upload or redistribute it. The QCOW2 output is a research snapshot.
 """
-import argparse,hashlib,io,json,os,pathlib,runpy,shutil,struct,subprocess,tarfile,uuid,zlib
-R=pathlib.Path(__file__).resolve().parents[1]
-p=argparse.ArgumentParser();p.add_argument('--memory-image',action='store_true');p.add_argument('--output-name',default='vendor-view');p.add_argument('--native-maintenance-stubs',action='store_true');a=p.parse_args()
-assert a.output_name.replace('-','').isalnum()
-O=R/'build'/a.output_name;O.mkdir(exist_ok=True)
-L=R/'tools/local';Q=R/'build/qemu11';env=os.environ.copy();env['LD_LIBRARY_PATH']=str(L/'usr/lib/x86_64-linux-gnu')
-os.environ['LD_LIBRARY_PATH']=env['LD_LIBRARY_PATH']
-image_fd=None
-def run(*args,**kw):return subprocess.run([str(x) for x in args],env=env,check=True,pass_fds=(() if image_fd is None else (image_fd,)),**kw)
-meta=runpy.run_path(str(R/'sources/gbos-vm/image/erofs_metadata.py'))['metadata'];meta.__globals__['D']=L/'usr/bin/dump.erofs'
-raw=R/'downloads/ruby-recovery.raw';lp=json.loads((R/'extracted/ruby/super.json').read_text())
-vendor=next(x for x in lp['slots'][0]['partitions'] if x['name']=='vendor_a');assert len(vendor['extents'])==1
-offset=vendor['extents'][0]['absolute_offset'];base=R/'extracted/ruby/vendor_a-files'
-original_policy=base/'etc/selinux/precompiled_sepolicy';policy=O/'precompiled_sepolicy'
-rules=['init','vendor_configs_file','file','mounton','init','system_file','file','mounton',
- 'init','serial_device','chr_file','open,read,write,getattr,ioctl']
-if a.native_maintenance_stubs:
- from native_vendor_in_vm import RULES
- rules=list(RULES)
-with (O/'policy-changes.txt').open('wb') as f:run(R/'build/extend-vendor-policy',original_policy,policy,*rules,stdout=f)
-fstab=(R/'build/compat-probe/files/fstab.android-desktop').read_text();lines=[]
-for line in fstab.splitlines():
- fields=line.split()
- if fields and fields[0]=='vendor':
-  if fields[2]!='erofs':continue
-  fields[0]='/dev/block/by-name/GBVENDOR';fields[4]='wait,first_stage_mount';line=' '.join(fields)
- lines.append(line)
-(O/'fstab.android-desktop').write_text('\n'.join(lines)+'\n')
-overlays={'etc/selinux/precompiled_sepolicy':policy.read_bytes()}
-if a.native_maintenance_stubs:
- for name in ['futility','crossystem','flashrom','fwtool','fwupd-binder','fwupd_blocking_update','gscutil','gscd','gsctool','vpd']:
-  if (base/'bin'/name).is_file():
-   overlays['bin/'+name]=b'#!/system/bin/sh\necho GBRUNCH_HARDWARE_MAINTENANCE_DISABLED >&2\nexit 1\n'
-with tarfile.open(O/'overlay.tar','w',format=tarfile.PAX_FORMAT) as t:
- parents={'.'}
- for name in overlays:
-  parts=pathlib.PurePosixPath(name).parts[:-1]
-  for i in range(1,len(parts)+1):parents.add('/'.join(parts[:i]))
- for name in sorted(parents):
-  m=meta(raw,'/' if name=='.' else '/'+name,offset)
-  ti=tarfile.TarInfo(name);ti.type=tarfile.DIRTYPE;ti.mode=m['mode']&0o7777;ti.uid=m['uid'];ti.gid=m['gid'];ti.mtime=m['mtime']
-  ti.pax_headers={} if name=='.' else {'SCHILY.xattr.'+k:v.decode() for k,v in m['xattrs'].items()};t.addfile(ti)
- for name,b in overlays.items():
-  m=meta(raw,'/'+name,offset);ti=tarfile.TarInfo(name);ti.size=len(b);ti.mode=m['mode']&0o7777;ti.uid=m['uid'];ti.gid=m['gid'];ti.mtime=m['mtime'];ti.pax_headers={'SCHILY.xattr.'+k:v.decode() for k,v in m['xattrs'].items()};t.addfile(ti,io.BytesIO(b))
-if a.memory_image:
- image_fd=os.memfd_create('gbrunch-local-vendor');image=pathlib.Path('/proc/self/fd/'+str(image_fd))
-else:image=O/'vendor.erofs'
-with raw.open('rb') as f:
- f.seek(offset+1024);sb=f.read(128);assert sb[:4]==bytes.fromhex('e2e1f5e0');bs=1<<sb[12]
- size=struct.unpack_from('<I',sb,36)[0]*bs;root=struct.unpack_from('<H',sb,14)[0];metadata=struct.unpack_from('<I',sb,40)[0]
- root_offset=metadata*bs+root*32;f.seek(offset+root_offset);oldroot=f.read(64)
- f.seek(offset)
- with image.open('wb') as dest:
-  remaining=size
-  while remaining:
-   b=f.read(min(remaining,1<<20));assert b;dest.write(b);remaining-=len(b)
-run(L/'usr/bin/mkfs.erofs','--incremental=data','--tar=f','-x0','-b4096','-T1230768000','-zlz4hc',image,O/'overlay.tar',stdout=subprocess.DEVNULL)
-# Preserve the original root's shared-xattr reference, as gbos-vm does.
-with image.open('r+b') as f:
- f.seek(root_offset);newroot=f.read(64);assert oldroot[2:4]==newroot[2:4] and not (oldroot[0]&1 or newroot[0]&1)
- f.seek(root_offset+32);f.write(oldroot[32:48]);f.seek(1024);b=bytearray(f.read(bs-1024));b[4:8]=bytes(4);crc=0xffffffff
- for value in b:
-  crc^=value
-  for _ in range(8):crc=(crc>>1)^(0x82f63b78 if crc&1 else 0)
- f.seek(1028);f.write(struct.pack('<I',crc))
-run(L/'usr/bin/fsck.erofs',image)
-actual=subprocess.check_output([str(L/'usr/bin/dump.erofs'),'--path=/etc/selinux/precompiled_sepolicy','--cat',str(image)],env=env,pass_fds=(() if image_fd is None else (image_fd,)))
-assert actual==policy.read_bytes()
-parent=R/'build/compat-probe/recovery-view.qcow2';info=json.loads(subprocess.check_output([str(Q/'qemu-img'),'info','--output=json',str(parent)]));prefix=O/'parent-prefix.bin'
-run(Q/'qemu-img','dd','-f','qcow2','if='+str(parent),'of='+str(prefix),'bs=512','count=34',stdout=subprocess.DEVNULL)
-b=prefix.read_bytes();mbr=bytearray(b[:512]);h=bytearray(b[512:1024]);tlba,count,esz=struct.unpack_from('<QII',h,72);table=bytearray(b[tlba*512:tlba*512+count*esz]);assert zlib.crc32(table)==struct.unpack_from('<I',h,88)[0]
-slot=next(i for i in range(count) if not any(table[i*esz:i*esz+16]));start=(info['virtual-size']+1048575)//1048576*2048
-end=start+(image.stat().st_size+511)//512-1;ts=(len(table)+511)//512;last=end+ts+1
-entry=bytearray(esz);entry[:16]=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le;entry[16:32]=uuid.UUID('4ab7c002-7400-4bab-b412-43cbd52b9fb1').bytes_le
-struct.pack_into('<QQQ',entry,32,start,end,0);entry[56:72]='GBVENDOR'.encode('utf-16le');table[slot*esz:(slot+1)*esz]=entry
-struct.pack_into('<Q',h,32,last);struct.pack_into('<Q',h,48,end);struct.pack_into('<I',h,88,zlib.crc32(table));struct.pack_into('<I',h,16,0);struct.pack_into('<I',h,16,zlib.crc32(h[:92]))
-bh=bytearray(h);struct.pack_into('<QQ',bh,24,last,1);struct.pack_into('<Q',bh,72,last-ts);struct.pack_into('<I',bh,16,0);struct.pack_into('<I',bh,16,zlib.crc32(bh[:92]));struct.pack_into('<I',mbr,458,min(last,0xffffffff))
-view=O/'recovery-vendor-view.qcow2'
-if view.exists():raise FileExistsError('Keep previous view for review; choose a clean owned build directory')
-run(Q/'qemu-img','create','-f','qcow2','-F','qcow2','-b',parent,view,(last+1)*512)
-for name,position,data in [('mbr',0,mbr),('header',512,h),('table',tlba*512,table),('backup-table',(last-ts)*512,table),('backup-header',last*512,bh)]:
- p=O/(name+'.bin');p.write_bytes(data);run(Q/'qemu-io','-f','qcow2','-c',f'write -s {p} {position} {len(data)}',view,stdout=subprocess.DEVNULL)
-run(Q/'qemu-io','-f','qcow2','-c',f'write -s {image} {start*512} {image.stat().st_size}',view,stdout=subprocess.DEVNULL)
-(O/'manifest.json').write_text(json.dumps({'scope':'local-only QEMU vendor experiment; never redistribute proprietary vendor view','source_vendor_offset':offset,'source_vendor_bytes':size,'vendor_sha256':hashlib.sha256(image.read_bytes()).hexdigest(),'policy_sha256':hashlib.sha256(policy.read_bytes()).hexdigest(),'rules':rules,'system_partitions':'original bytes and AVB preserved','vendor':'new independent GBVENDOR, original logical vendor untouched; generated view has no Google AVB signature','view':str(view),'original_partition_records_unchanged':True},indent=2)+'\n')
-print(view)
+import argparse
+import hashlib
+import io
+import json
+import os
+import pathlib
+import re
+import runpy
+import shutil
+import struct
+import subprocess
+import tarfile
+import zlib
+
+from disk_layout import gpt_payload, next_free_gpt_index, require
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+LOCAL_TOOLS = ROOT / "tools/local"
+QEMU_TOOLS = ROOT / "build/qemu11"
+RAW_RECOVERY = ROOT / "downloads/ruby-recovery.raw"
+LOGICAL_METADATA = ROOT / "extracted/ruby/super.json"
+VENDOR_FILES = ROOT / "extracted/ruby/vendor_a-files"
+PARENT_VIEW = ROOT / "build/compat-probe/recovery-view.qcow2"
+EXTEND_POLICY = ROOT / "build/extend-vendor-policy"
+DUMP_EROFS = LOCAL_TOOLS / "usr/bin/dump.erofs"
+MIB = 1 << 20
+SECTOR_SIZE = 512
+CRC32C_POLYNOMIAL = 0x82F63B78
+
+MAINTENANCE_STUBS = (
+    "futility",
+    "crossystem",
+    "flashrom",
+    "fwtool",
+    "fwupd-binder",
+    "fwupd_blocking_update",
+    "gscutil",
+    "gscd",
+    "gsctool",
+    "vpd",
+)
+
+BASE_POLICY_RULES = (
+    "init", "vendor_configs_file", "file", "mounton",
+    "init", "system_file", "file", "mounton",
+    "init", "serial_device", "chr_file", "open,read,write,getattr,ioctl",
+)
+
+
+def run(environment, command, *args, image_fd=None, **kwargs):
+    """Run a checked command with the memfd passed only when one is in use."""
+    pass_fds = () if image_fd is None else (image_fd,)
+    return subprocess.run(
+        [str(command), *(str(arg) for arg in args)],
+        env=environment,
+        check=True,
+        pass_fds=pass_fds,
+        **kwargs,
+    )
+
+
+def sha256_file(path):
+    hasher = hashlib.sha256()
+    with pathlib.Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(8 << 20), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def load_erofs_metadata_tool():
+    module = runpy.run_path(str(ROOT / "sources/gbos-vm/image/erofs_metadata.py"))
+    metadata = module["metadata"]
+    metadata.__globals__["D"] = DUMP_EROFS
+    return metadata
+
+
+def read_vendor_layout():
+    metadata = json.loads(LOGICAL_METADATA.read_text())
+    vendor = next(
+        (part for part in metadata["slots"][0]["partitions"] if part["name"] == "vendor_a"),
+        None,
+    )
+    require(vendor is not None, "Recovery super metadata has no vendor_a partition.")
+    require(len(vendor["extents"]) == 1, "Only a single vendor_a extent is supported.")
+    extent = vendor["extents"][0]
+    require(extent["target_type"] == 0 and extent["source"] == 0,
+            "vendor_a uses an unsupported liblp extent type.")
+    return extent["absolute_offset"], extent["bytes"]
+
+
+def build_policy(environment, output_dir, maintenance_stubs):
+    source_policy = VENDOR_FILES / "etc/selinux/precompiled_sepolicy"
+    output_policy = output_dir / "precompiled_sepolicy"
+    require(source_policy.is_file(), f"Original vendor policy is missing: {source_policy}")
+
+    rules = list(BASE_POLICY_RULES)
+    if maintenance_stubs:
+        from native_vendor_in_vm import RULES
+        rules = list(RULES)
+
+    with (output_dir / "policy-changes.txt").open("wb") as log:
+        run(
+            environment,
+            EXTEND_POLICY,
+            source_policy,
+            output_policy,
+            *rules,
+            stdout=log,
+        )
+    require(output_policy.is_file() and output_policy.stat().st_size > 0,
+            "Policy extension did not produce an output.")
+    return output_policy, rules
+
+
+def build_fstab(output_dir):
+    source = ROOT / "build/compat-probe/files/fstab.android-desktop"
+    lines = []
+
+    for line in source.read_text().splitlines():
+        fields = line.split()
+        if fields and fields[0] == "vendor":
+            if len(fields) < 5:
+                raise ValueError("Malformed vendor fstab row.")
+            if fields[2] != "erofs":
+                continue
+            fields[0] = "/dev/block/by-name/GBVENDOR"
+            fields[4] = "wait,first_stage_mount"
+            line = " ".join(fields)
+        lines.append(line)
+
+    destination = output_dir / "fstab.android-desktop"
+    destination.write_text("\n".join(lines) + "\n")
+    return destination
+
+
+def build_overlay_files(output_dir, policy, metadata, maintenance_stubs):
+    overlay = {"etc/selinux/precompiled_sepolicy": policy.read_bytes()}
+
+    if maintenance_stubs:
+        for name in MAINTENANCE_STUBS:
+            if (VENDOR_FILES / "bin" / name).is_file():
+                overlay[f"bin/{name}"] = (
+                    b"#!/system/bin/sh\n"
+                    b"echo GBRUNCH_HARDWARE_MAINTENANCE_DISABLED >&2\n"
+                    b"exit 1\n"
+                )
+
+    raw_offset, _ = read_vendor_layout()
+    archive_path = output_dir / "overlay.tar"
+
+    with tarfile.open(archive_path, "w", format=tarfile.PAX_FORMAT) as archive:
+        directories = {"."}
+        for name in overlay:
+            parts = pathlib.PurePosixPath(name).parts[:-1]
+            for index in range(1, len(parts) + 1):
+                directories.add("/".join(parts[:index]))
+
+        for name in sorted(directories):
+            path = "/" if name == "." else "/" + name
+            metadata_row = metadata(RAW_RECOVERY, path, raw_offset)
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE
+            entry.mode = metadata_row["mode"] & 0o7777
+            entry.uid = metadata_row["uid"]
+            entry.gid = metadata_row["gid"]
+            entry.mtime = metadata_row["mtime"]
+            entry.pax_headers = (
+                {}
+                if name == "."
+                else {
+                    "SCHILY.xattr." + key: value.decode()
+                    for key, value in metadata_row["xattrs"].items()
+                }
+            )
+            archive.addfile(entry)
+
+        for name, data in overlay.items():
+            metadata_row = metadata(RAW_RECOVERY, "/" + name, raw_offset)
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            entry.mode = metadata_row["mode"] & 0o7777
+            entry.uid = metadata_row["uid"]
+            entry.gid = metadata_row["gid"]
+            entry.mtime = metadata_row["mtime"]
+            entry.pax_headers = {
+                "SCHILY.xattr." + key: value.decode()
+                for key, value in metadata_row["xattrs"].items()
+            }
+            archive.addfile(entry, io.BytesIO(data))
+
+    return archive_path
+
+
+def read_original_vendor(raw_offset, image, image_fd=None):
+    """Copy the existing EROFS vendor bytes into a local regular file or memfd."""
+    with RAW_RECOVERY.open("rb") as source:
+        source.seek(raw_offset + 1024)
+        superblock = source.read(128)
+        require(len(superblock) == 128, "Truncated original vendor EROFS superblock.")
+        require(superblock[:4] == bytes.fromhex("e2e1f5e0"), "Original vendor is not EROFS.")
+
+        log_block_size = superblock[12]
+        require(log_block_size <= 12, "Unsupported EROFS block size.")
+        block_size = 1 << log_block_size
+        block_count = struct.unpack_from("<I", superblock, 36)[0]
+        root_inode = struct.unpack_from("<H", superblock, 14)[0]
+        metadata_block = struct.unpack_from("<I", superblock, 40)[0]
+        image_size = block_count * block_size
+        require(image_size > 0, "Original vendor EROFS image is empty.")
+
+        root_offset = metadata_block * block_size + root_inode * 32
+        require(root_offset + 64 <= image_size, "EROFS root inode exceeds vendor image.")
+        source.seek(raw_offset + root_offset)
+        original_root = source.read(64)
+        require(len(original_root) == 64, "Truncated EROFS root inode.")
+
+        source.seek(raw_offset)
+        with image.open("wb") as destination:
+            remaining = image_size
+            while remaining:
+                block = source.read(min(remaining, 1 << 20))
+                require(bool(block), "Short read while copying original vendor image.")
+                destination.write(block)
+                remaining -= len(block)
+
+    return image_size, block_size, root_offset, original_root
+
+
+def crc32c(data):
+    checksum = 0xFFFFFFFF
+    for value in data:
+        checksum ^= value
+        for _ in range(8):
+            checksum = (checksum >> 1) ^ (
+                CRC32C_POLYNOMIAL if checksum & 1 else 0
+            )
+    return checksum
+
+
+def preserve_erofs_root_xattrs(image, block_size, root_offset, original_root):
+    """Restore the original root shared-xattr reference and update superblock CRC."""
+    with image.open("r+b") as stream:
+        stream.seek(root_offset)
+        new_root = stream.read(64)
+        require(len(new_root) == 64, "Truncated rewritten EROFS root inode.")
+        require(
+            original_root[2:4] == new_root[2:4]
+            and not (original_root[0] & 1 or new_root[0] & 1),
+            "Incremental EROFS changed root inode layout unexpectedly.",
+        )
+
+        stream.seek(root_offset + 32)
+        stream.write(original_root[32:48])
+
+        stream.seek(1024)
+        superblock = bytearray(stream.read(block_size - 1024))
+        require(len(superblock) == block_size - 1024, "Truncated rewritten EROFS superblock.")
+        superblock[4:8] = bytes(4)
+        stream.seek(1028)
+        stream.write(struct.pack("<I", crc32c(superblock)))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def build_vendor_image(environment, output_dir, overlay_tar, raw_offset, memory_image):
+    image_fd = None
+    if memory_image:
+        image_fd = os.memfd_create("gbrunch-local-vendor")
+        image = pathlib.Path(f"/proc/self/fd/{image_fd}")
+    else:
+        image = output_dir / "vendor.erofs"
+
+    try:
+        size, block_size, root_offset, root_inode = read_original_vendor(
+            raw_offset, image
+        )
+        run(
+            environment,
+            LOCAL_TOOLS / "usr/bin/mkfs.erofs",
+            "--incremental=data",
+            "--tar=f",
+            "-x0",
+            "-b4096",
+            "-T1230768000",
+            "-zlz4hc",
+            image,
+            overlay_tar,
+            stdout=subprocess.DEVNULL,
+        )
+        preserve_erofs_root_xattrs(image, block_size, root_offset, root_inode)
+        run(environment, LOCAL_TOOLS / "usr/bin/fsck.erofs", image)
+
+        actual_policy = subprocess.check_output(
+            [
+                str(DUMP_EROFS),
+                "--path=/etc/selinux/precompiled_sepolicy",
+                "--cat",
+                str(image),
+            ],
+            env=environment,
+            pass_fds=() if image_fd is None else (image_fd,),
+        )
+        expected_policy = (output_dir / "precompiled_sepolicy").read_bytes()
+        require(actual_policy == expected_policy, "Generated vendor policy differs from staged policy.")
+        require(image.stat().st_size <= size, "Generated vendor image exceeds original vendor size.")
+        return image_fd, image, size
+    except Exception:
+        if image_fd is not None:
+            os.close(image_fd)
+        raise
+
+
+def read_gpt_prefix(environment, output_dir):
+    prefix = output_dir / "parent-prefix.bin"
+    run(
+        environment,
+        QEMU_TOOLS / "qemu-img",
+        "dd",
+        "-f", "qcow2",
+        "if=" + str(PARENT_VIEW),
+        "of=" + str(prefix),
+        "bs=512",
+        "count=34",
+        stdout=subprocess.DEVNULL,
+    )
+    data = prefix.read_bytes()
+    require(len(data) == 34 * SECTOR_SIZE, "Truncated parent GPT prefix.")
+    mbr = bytearray(data[:512])
+    header = bytearray(data[512:1024])
+    require(mbr[510:512] == b"\x55\xaa", "Invalid parent MBR signature.")
+    require(header[:8] == b"EFI PART", "Invalid parent GPT signature.")
+
+    header_size = struct.unpack_from("<I", header, 12)[0]
+    require(92 <= header_size <= 512, "Invalid parent GPT header size.")
+    stored_crc = struct.unpack_from("<I", header, 16)[0]
+    crc_header = bytearray(header[:header_size])
+    crc_header[16:20] = bytes(4)
+    require(zlib.crc32(crc_header) == stored_crc, "Parent GPT header CRC mismatch.")
+
+    table_lba, entry_count, entry_size = struct.unpack_from("<QII", header, 72)
+    require(table_lba == 2 and entry_size == 128, "Unsupported parent GPT geometry.")
+    table_bytes = entry_count * entry_size
+    require(0 < table_bytes <= len(data) - table_lba * SECTOR_SIZE,
+            "Parent GPT entry array exceeds captured prefix.")
+    table = bytearray(data[table_lba * SECTOR_SIZE : table_lba * SECTOR_SIZE + table_bytes])
+    require(zlib.crc32(table) == struct.unpack_from("<I", header, 88)[0],
+            "Parent GPT entry-array CRC mismatch.")
+    return mbr, header, table, table_lba, entry_count, entry_size
+
+
+def build_vendor_gpt(mbr, header, table, table_lba, entry_count, entry_size, image_size, parent_size):
+    slot = next_free_gpt_index(table, entry_count, entry_size) - 1
+
+    vendor_start = ((parent_size + MIB - 1) // MIB) * (MIB // SECTOR_SIZE)
+    vendor_bytes = ((image_size + SECTOR_SIZE - 1) // SECTOR_SIZE) * SECTOR_SIZE
+    vendor_end = vendor_start + vendor_bytes // SECTOR_SIZE - 1
+    table_sectors = len(table) // SECTOR_SIZE
+    backup_lba = vendor_end + table_sectors + 1
+    partition = {
+        "index": slot + 1,
+        "name": "GBVENDOR",
+        "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "guid": "4ab7c002-7400-4bab-b412-43cbd52b9fb1",
+        "offset": vendor_start * SECTOR_SIZE,
+        "bytes": vendor_bytes,
+        "attributes": 0,
+    }
+    layout = {"table": table, "header": header, "backup": backup_lba}
+    new_table, new_header, backup_header = gpt_payload(
+        layout,
+        [partition],
+        disk_bytes=(backup_lba + 1) * SECTOR_SIZE,
+    )
+
+    # Keep the protective MBR length in sync with the expanded virtual disk.
+    new_mbr = bytearray(mbr)
+    require(new_mbr[510:512] == b"\x55\xaa", "Invalid parent MBR signature.")
+    require(new_mbr[450] == 0xEE, "Parent MBR is missing its protective GPT entry.")
+    struct.pack_into("<I", new_mbr, 458, min(backup_lba, 0xFFFFFFFF))
+
+    return (
+        vendor_start,
+        backup_lba,
+        bytes(new_mbr),
+        new_header,
+        new_table,
+        backup_header,
+        table_lba,
+    )
+
+
+def write_qcow_overlay(environment, output_dir, image_fd, vendor_image,
+                       vendor_start_sector, mbr, header, table, backup_header,
+                       backup_lba, backup_table_lba, primary_table_lba):
+    view = output_dir / "recovery-vendor-view.qcow2"
+    require(not view.exists(), "Keep previous view for review; choose a clean owned build directory.")
+
+    run(
+        environment,
+        QEMU_TOOLS / "qemu-img",
+        "create",
+        "-f", "qcow2",
+        "-F", "qcow2",
+        "-b", PARENT_VIEW,
+        view,
+        (backup_lba + 1) * SECTOR_SIZE,
+    )
+
+    table_positions = [
+        ("mbr", 0, mbr),
+        ("header", SECTOR_SIZE, header),
+        ("table", primary_table_lba * SECTOR_SIZE, table),
+        ("backup-table", backup_table_lba * SECTOR_SIZE, table),
+        ("backup-header", backup_lba * SECTOR_SIZE, backup_header),
+    ]
+    for name, position, payload in table_positions:
+        path = output_dir / (name + ".bin")
+        path.write_bytes(payload)
+        run(
+            environment,
+            QEMU_TOOLS / "qemu-io",
+            "-f", "qcow2",
+            "-c", f"write -s {path} {position} {len(payload)}",
+            view,
+            stdout=subprocess.DEVNULL,
+        )
+
+    run(
+        environment,
+        QEMU_TOOLS / "qemu-io",
+        "-f", "qcow2",
+        "-c", f"write -s {vendor_image} {vendor_start_sector * SECTOR_SIZE} {vendor_image.stat().st_size}",
+        view,
+        stdout=subprocess.DEVNULL,
+        pass_fds=() if image_fd is None else (image_fd,),
+    )
+    return view
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--memory-image", action="store_true")
+    parser.add_argument("--output-name", default="vendor-view")
+    parser.add_argument("--native-maintenance-stubs", action="store_true")
+    args = parser.parse_args()
+
+    require(
+        bool(re.fullmatch(r"[A-Za-z0-9-]+", args.output_name)),
+        "Output name must contain only ASCII letters, digits and hyphens.",
+    )
+    output_dir = ROOT / "build" / args.output_name
+    output_dir.mkdir(exist_ok=True)
+
+    environment = os.environ.copy()
+    environment["LD_LIBRARY_PATH"] = str(LOCAL_TOOLS / "usr/lib/x86_64-linux-gnu")
+
+    raw_offset, original_vendor_size = read_vendor_layout()
+    metadata = load_erofs_metadata_tool()
+    policy, rules = build_policy(environment, output_dir, args.native_maintenance_stubs)
+    build_fstab(output_dir)
+    overlay_tar = build_overlay_files(
+        output_dir, policy, metadata, args.native_maintenance_stubs
+    )
+
+    image_fd, vendor_image, _ = build_vendor_image(
+        environment, output_dir, overlay_tar, raw_offset, args.memory_image
+    )
+    try:
+        parent_info = json.loads(
+            subprocess.check_output(
+                [
+                    str(QEMU_TOOLS / "qemu-img"),
+                    "info",
+                    "--output=json",
+                    str(PARENT_VIEW),
+                ],
+                env=environment,
+            )
+        )
+        parent_size = parent_info["virtual-size"]
+        mbr, header, table, table_lba, count, entry_size = read_gpt_prefix(
+            environment, output_dir
+        )
+        (
+            vendor_start,
+            backup_lba,
+            mbr,
+            header,
+            table,
+            backup_header,
+            table_lba,
+        ) = build_vendor_gpt(
+            mbr, header, table, table_lba, count, entry_size,
+            vendor_image.stat().st_size, parent_size,
+        )
+        backup_table_lba = backup_lba - len(table) // SECTOR_SIZE
+
+        view = write_qcow_overlay(
+            environment, output_dir, image_fd, vendor_image,
+            vendor_start, mbr, header, table, backup_header, backup_lba,
+            backup_table_lba, table_lba,
+        )
+
+        manifest = {
+            "scope": "local-only QEMU vendor experiment; never redistribute proprietary vendor view",
+            "source_vendor_offset": raw_offset,
+            "source_vendor_bytes": original_vendor_size,
+            "vendor_sha256": sha256_file(vendor_image),
+            "policy_sha256": sha256_file(policy),
+            "rules": rules,
+            "system_partitions": "original bytes and AVB preserved",
+            "vendor": "new independent GBVENDOR, original logical vendor untouched; generated view has no Google AVB signature",
+            "view": str(view),
+            "original_partition_records_unchanged": True,
+        }
+        (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        print(view)
+    finally:
+        if image_fd is not None:
+            os.close(image_fd)
+
+
+if __name__ == "__main__":
+    main()

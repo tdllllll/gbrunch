@@ -93,13 +93,15 @@ Do not assume another HP configuration contains the same devices. See [the physi
 
 ## Build and source organization
 
+See [the developer map](docs/DEVELOPER-MAP.md) for entrypoints, shared module ownership, dependency direction and test commands.
+
 - [toolkit/](toolkit/): live desktop, storage setup, trial deployment, ISO build recipes and licenses.
 - [tools/](tools/): local recovery import, compatibility assembly, vendor/policy helpers, installers, diagnostics and research tests.
 - [patches/](patches/): experimental QEMU instruction support used during x86 research; not needed for normal HP bare-metal execution.
 - [validation/](validation/): selected non-private test summaries, source commit references and toolbox screenshot.
 - [BUILD.md](BUILD.md): historical research build notes; [toolkit/BUILD.md](toolkit/BUILD.md): current Linux ISO build recipe.
 
-For the toolbox build, the pinned 42 MB redistributable dependency archive is under `dist/`; fetch it with `python3 tools/fetch_toolbox_assets.py` and follow `toolkit/BUILD.md`. Google recovery is not required to build the Linux ISO.
+For the toolbox build, the pinned 42 MB redistributable dependency archive is under `dist/`; fetch it with `python3 tools/bootstrap.py toolbox-assets` and follow `toolkit/BUILD.md`. Google recovery is not required to build the Linux ISO.
 
 The research scripts retain development-environment paths and staged dependencies. They are published for review and collaboration, not presented as a universal one-command source bootstrap. The local toolbox workflow is the intended user-facing path. Debian package versions are recorded, but the ISO is not yet byte-reproducible from a frozen snapshot.
 

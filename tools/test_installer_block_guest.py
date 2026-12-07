@@ -1,7 +1,1386 @@
 #!/usr/bin/env python3
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
-import pathlib,json,hashlib,fcntl,struct
+import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
+import shutil
 import dualboot_installer as m
+import installer_plan as plan_engine
+import installer_apply as apply_engine
+import disk_layout as disk
+import inspect_recovery
+import prepare_recovery
+import assemble_native_android as native_builder
+import build_hp_diagnostics as hp_builder
+import build_installer_usb as installer_builder
+import update_external_ssd_macos as external_updater
+import build_compat_probe as compat_probe_builder
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+def check(condition, message="fixture assertion failed"):
+    if not condition:
+        raise AssertionError(message)
+
+def verify_cpio_path_guard():
+    def entry(name, payload):
+        encoded=name.encode()+b"\0"
+        fields=[1,0o100644,0,0,1,0,len(payload),0,0,0,0,len(encoded),0]
+        header=b"070701"+b"".join(f"{value:08x}".encode() for value in fields)
+        record=header+encoded
+        record+=bytes((-len(record))%4)
+        record+=payload
+        record+=bytes((-len(record))%4)
+        return record
+    with tempfile.TemporaryDirectory(prefix="gbrunch-cpio-guard-") as td:
+        try:
+            inspect_recovery.extract_cpio(entry("../escape",b"x"),pathlib.Path(td))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Path-traversal CPIO entry was accepted")
+
+verify_cpio_path_guard()
+
+
+def verify_android_boot_inspector_formats():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-boot-inspector-") as td:
+        root = pathlib.Path(td)
+
+        boot_v3 = bytearray(4096)
+        boot_v3[:8] = b"ANDROID!"
+        struct.pack_into("<I", boot_v3, 20, 1580)
+        struct.pack_into("<I", boot_v3, 40, 3)
+        info_v3 = inspect_recovery.boot(bytes(boot_v3), "boot-v3", root)
+        check(info_v3["header_version"] == 3)
+        check(info_v3["kernel_bytes"] == 0)
+        check(info_v3["ramdisk_bytes"] == 0)
+
+        boot_v4 = bytearray(4096)
+        boot_v4[:8] = b"ANDROID!"
+        struct.pack_into("<I", boot_v4, 20, 1584)
+        struct.pack_into("<I", boot_v4, 40, 4)
+        struct.pack_into("<I", boot_v4, 1580, 16)
+        info_v4 = inspect_recovery.boot(bytes(boot_v4), "boot-v4", root)
+        check(info_v4["header_version"] == 4)
+        check(info_v4["signature_bytes"] == 16)
+
+        vendor_v4 = bytearray(4096)
+        vendor_v4[:8] = b"VNDRBOOT"
+        struct.pack_into("<II", vendor_v4, 8, 4, 4096)
+        struct.pack_into("<I", vendor_v4, 2096, 2128)
+        struct.pack_into("<IIII", vendor_v4, 2112, 0, 0, 0, 0)
+        info_vendor = inspect_recovery.boot(
+            bytes(vendor_v4),
+            "vendor-boot-v4",
+            root,
+        )
+        check(info_vendor["header_version"] == 4)
+        check(info_vendor["page_size"] == 4096)
+        check(info_vendor["fragments"] == [])
+        check((root / "vendor-boot-v4" / "bootconfig").is_file())
+
+        malformed = bytearray(4096)
+        malformed[:8] = b"ANDROID!"
+        struct.pack_into("<I", malformed, 8, 1)
+        struct.pack_into("<I", malformed, 40, 3)
+        try:
+            inspect_recovery.boot(bytes(malformed), "truncated-boot", root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Truncated Android kernel was accepted")
+
+        try:
+            inspect_recovery.boot(bytes(4096), "../escape", root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unsafe boot output name was accepted")
+
+        invalid_vendor = bytearray(vendor_v4)
+        struct.pack_into("<I", invalid_vendor, 12, 3000)
+        try:
+            inspect_recovery.boot(bytes(invalid_vendor), "invalid-vendor", root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid vendor boot page size was accepted")
+
+
+verify_android_boot_inspector_formats()
+
+
+def verify_sparse_recovery_extract():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-sparse-extract-") as td:
+        root=pathlib.Path(td)
+        archive=root/"recovery.zip"
+        destination=root/"recovery.raw"
+        payload=b"A"*4096+b"\0"*(2<<20)+b"B"*4096
+        with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_DEFLATED) as zipped:
+            zipped.writestr("image.bin",payload)
+        expected=hashlib.sha256(payload).hexdigest()
+        result=prepare_recovery.extract_sparse_member(
+            archive,"image.bin",destination,len(payload),expected
+        )
+        check(result==expected)
+        check(destination.stat().st_size==len(payload))
+        check(hashlib.sha256(destination.read_bytes()).hexdigest()==expected)
+
+verify_sparse_recovery_extract()
+def verify_shared_disk_helpers():
+ for entries in (128,248):
+  table=bytearray(entries*128)
+  table_sectors=len(table)//512
+  header=bytearray(512)
+  header[:8]=b'EFI PART'
+  struct.pack_into('<I',header,12,92)
+  struct.pack_into('<QQQQ',header,24,1,8192,2+table_sectors,8192-table_sectors-1)
+  struct.pack_into('<QIII',header,72,2,entries,128,zlib.crc32(table))
+  layout={'table':table,'header':header,'backup':8192,'parts':[]}
+  part={'index':1,'type_guid':'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',
+        'guid':str(uuid.uuid4()),'offset':1<<20,'bytes':1<<20,
+        'attributes':0,'name':'GBRUNCH_TEST'}
+  _,_,backup=m.gpt_payload(layout,[part])
+  expected=8192-(entries*128//512)
+  check(struct.unpack_from('<Q',backup,72)[0]==expected)
+
+  invalid=dict(part,index=entries+1)
+  try:
+   m.gpt_payload(layout,[invalid])
+  except ValueError:
+   pass
+  else:
+   raise AssertionError("Out-of-range GPT entry index was accepted")
+
+  unaligned=dict(part,offset=(1<<20)+1)
+  try:
+   m.gpt_payload(layout,[unaligned])
+  except ValueError:
+   pass
+  else:
+   raise AssertionError("Unaligned GPT partition offset was accepted")
+
+ with tempfile.TemporaryDirectory(prefix='gbrunch-copy-test-') as td:
+  root=pathlib.Path(td);source=root/'source.bin';target=root/'target.bin'
+  data=(b'partition-copy-check-'*500000)+b'end'
+  source.write_bytes(b'X'*19+data)
+  with target.open('wb') as f:f.truncate(16<<20)
+  partition={'name':'TEST','source_offset':19,'source_bytes':len(data),
+             'offset':4096,'bytes':((len(data)+(1<<20)-1)//(1<<20))*(1<<20)}
+  src=os.open(source,os.O_RDONLY);dst=os.open(target,os.O_RDWR)
+  try:
+   writer=m.Writer(dst,{'new_partitions':[partition]})
+   digest=m.copy_partition(src,dst,writer,source,target,partition)
+   check(digest==hashlib.sha256(data).hexdigest())
+   with target.open('rb') as f:f.seek(partition['offset']);check(f.read(len(data))==data)
+  finally:os.close(src);os.close(dst)
+
+verify_shared_disk_helpers()
+
+
+def verify_installer_plan_allocation():
+    source_parts = [
+        dict(
+            index=1,
+            name="userdata",
+            offset=2 * m.MiB,
+            bytes=4 * m.MiB,
+            type_guid="0fc63daf-8483-4772-8e79-3d69d8477de4",
+            attributes=0,
+        ),
+        dict(
+            index=2,
+            name="EFI-SYSTEM",
+            offset=6 * m.MiB,
+            bytes=3 * m.MiB,
+            type_guid="c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            attributes=0,
+        ),
+    ]
+    existing = [
+        dict(
+            index=1,
+            name="WINDOWS-ESP",
+            guid=str(uuid.uuid4()),
+            type_guid="c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            offset=8 * m.MiB,
+            bytes=8 * m.MiB,
+            attributes=0,
+        )
+    ]
+    target_header = bytearray(512)
+    last_lba = (256 * m.MiB // 512) - 34
+    struct.pack_into("<QQ", target_header, 40, 34, last_lba)
+    source_layout = {"parts": source_parts}
+    target_layout = {"parts": existing, "header": target_header}
+
+    gaps = m._unallocated_extents(target_layout)
+    check(
+        gaps
+        == [
+            (1 * m.MiB, 8 * m.MiB),
+            (16 * m.MiB, (last_lba + 1) * 512),
+        ]
+    )
+
+    new, allocation_start, allocation_end, required = (
+        m._allocate_new_partitions(
+            source_layout,
+            target_layout,
+            userdata_gib=0,
+            fixture=True,
+        )
+    )
+    check(allocation_start == 16 * m.MiB)
+    check(required == 67 * m.MiB)
+    check(allocation_end == allocation_start + required)
+    check([part["index"] for part in new] == [2, 3])
+    check([part["name"] for part in new] == ["userdata", "GBRUNCH_EFI"])
+    check([part["bytes"] for part in new] == [64 * m.MiB, 3 * m.MiB])
+
+    plan = {
+        "fixture": True,
+        "userdata_gib": 0,
+        "existing_partitions": existing,
+        "new_partitions": new,
+    }
+    m.validate_plan_layout(plan, source_layout, target_layout)
+
+    overlapping = dict(plan)
+    overlapping["new_partitions"] = [dict(part) for part in new]
+    overlapping["new_partitions"][1]["offset"] = new[0]["offset"]
+    try:
+        m.validate_plan_layout(overlapping, source_layout, target_layout)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Overlapping planned extents were accepted")
+
+
+verify_installer_plan_allocation()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def verify_installer_plan_policy_helpers():
+    source_parts = []
+    for name in sorted(m.EXPECTED):
+        source_parts.append(
+            {
+                "name": name,
+                "guid": m.SOURCE_GUIDS.get(name, str(uuid.uuid4())),
+                "offset": 0,
+                "bytes": 1,
+                "attributes": 0,
+                "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            }
+        )
+    compatibility = next(
+        partition for partition in source_parts
+        if partition["name"] == "GBRUNCH"
+    )
+    compatibility["bytes"] = 64 * m.MiB
+    source_layout = {"parts": source_parts}
+
+    original_sha_range = plan_engine.sha_range
+    plan_engine.sha_range = lambda path, offset, size: m.COMPAT_HASH
+    try:
+        indexed = m._inspect_source_profile("unused-source", source_layout)
+        check(set(indexed) == m.EXPECTED)
+
+        for mutate, message in (
+            (
+                lambda parts: parts.pop(),
+                "incomplete source profile",
+            ),
+            (
+                lambda parts: next(
+                    part for part in parts if part["name"] == "GBRUNCH"
+                ).update(guid=str(uuid.uuid4())),
+                "invalid compatibility GUID",
+            ),
+            (
+                lambda parts: next(
+                    part for part in parts if part["name"] == "GBRUNCH"
+                ).update(bytes=32 * m.MiB),
+                "invalid compatibility partition size",
+            ),
+        ):
+            modified = [dict(part) for part in source_parts]
+            mutate(modified)
+            try:
+                m._inspect_source_profile("unused-source", {"parts": modified})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Accepted " + message)
+
+        plan_engine.sha_range = lambda path, offset, size: "not-the-pinned-hash"
+        try:
+            m._inspect_source_profile("unused-source", source_layout)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted an unverified V7 compatibility image")
+    finally:
+        plan_engine.sha_range = original_sha_range
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-window-target-") as td:
+        target_path = pathlib.Path(td) / "target.raw"
+        target_path.write_bytes(bytes(2 * m.MiB))
+        windows_guid = str(uuid.uuid4())
+        target_parts = [
+            {
+                "name": "WINDOWS-ESP",
+                "type_guid": m.ESP,
+                "guid": str(uuid.uuid4()),
+                "offset": 0,
+                "bytes": m.MiB,
+            },
+            {
+                "name": "Windows",
+                "type_guid": m.BASIC,
+                "guid": windows_guid,
+                "offset": m.MiB,
+                "bytes": m.MiB,
+            },
+        ]
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"NTFS    ")
+        check(
+            m._inspect_windows_target(target_path, {"parts": target_parts})
+            == [windows_guid]
+        )
+
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"-FVE-FS-")
+        try:
+            m._inspect_windows_target(target_path, {"parts": target_parts})
+        except ValueError as exc:
+            check("BitLocker" in str(exc))
+        else:
+            raise AssertionError("Accepted a BitLocker-protected Windows volume")
+
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"FAT     ")
+        try:
+            m._inspect_windows_target(target_path, {"parts": target_parts})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted a destination without NTFS Windows")
+
+        occupied = [dict(part) for part in target_parts]
+        occupied.append(
+            {
+                "name": "GBRUNCH",
+                "type_guid": m.BASIC,
+                "guid": str(uuid.uuid4()),
+                "offset": 0,
+                "bytes": 512,
+            }
+        )
+        try:
+            m._inspect_windows_target(target_path, {"parts": occupied})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted an existing GBRUNCH target partition")
+
+    for size in (16, 32, 48, 64):
+        m._validate_userdata_size(size, fixture=False)
+    try:
+        m._validate_userdata_size(0, fixture=False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Accepted live userdata size zero")
+    m._validate_userdata_size(0, fixture=True)
+
+
+verify_installer_plan_policy_helpers()
+
+
+def verify_installer_apply_rechecks_os_profile():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-apply-preflight-") as td:
+        root = pathlib.Path(td)
+        source_path = root / "source.raw"
+        target_path = root / "target.raw"
+        source_path.write_bytes(bytes(2 * m.MiB))
+        target_path.write_bytes(bytes(2 * m.MiB))
+
+        source_parts = []
+        for name in sorted(m.EXPECTED):
+            source_parts.append(
+                {
+                    "name": name,
+                    "guid": m.SOURCE_GUIDS.get(name, str(uuid.uuid4())),
+                    "offset": 0,
+                    "bytes": 1,
+                    "attributes": 0,
+                    "type_guid": m.BASIC,
+                }
+            )
+        compatibility = next(
+            part for part in source_parts if part["name"] == "GBRUNCH"
+        )
+        compatibility["bytes"] = 64 * m.MiB
+
+        windows_guid = str(uuid.uuid4())
+        target_parts = [
+            {
+                "name": "Windows-ESP",
+                "type_guid": m.ESP,
+                "guid": str(uuid.uuid4()),
+                "offset": 0,
+                "bytes": m.MiB,
+            },
+            {
+                "name": "Windows",
+                "type_guid": m.BASIC,
+                "guid": windows_guid,
+                "offset": m.MiB,
+                "bytes": m.MiB,
+            },
+        ]
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"NTFS    ")
+
+        source_layout = {"hash": "source-gpt", "parts": source_parts}
+        target_layout = {"hash": "target-gpt", "parts": target_parts}
+        source_identity = {
+            "path": str(source_path),
+            "bytes": source_path.stat().st_size,
+            "inode": source_path.stat().st_ino,
+            "device": source_path.stat().st_dev,
+            "serial": "FILE-FIXTURE",
+        }
+        target_identity = {
+            "path": str(target_path),
+            "bytes": target_path.stat().st_size,
+            "inode": target_path.stat().st_ino,
+            "device": target_path.stat().st_dev,
+            "serial": "FILE-FIXTURE",
+        }
+        plan = {
+            "source": source_identity,
+            "target": target_identity,
+            "source_gpt_sha256": source_layout["hash"],
+            "target_gpt_sha256": target_layout["hash"],
+            "windows_guids": [windows_guid],
+        }
+
+        original_identity = apply_engine.identity
+        original_read_layout = apply_engine.read_layout
+        original_sha_range = plan_engine.sha_range
+        original_validate_plan_layout = apply_engine.validate_plan_layout
+        apply_engine.identity = lambda path, fixture: (
+            source_identity if str(path) == str(source_path) else target_identity
+        )
+        apply_engine.read_layout = lambda path: (
+            source_layout if str(path) == str(source_path) else target_layout
+        )
+        plan_engine.sha_range = lambda path, offset, size: m.COMPAT_HASH
+        apply_engine.validate_plan_layout = lambda *args: None
+        try:
+            result = m._inspect_apply_disks(
+                plan,
+                str(source_path),
+                str(target_path),
+                fixture=True,
+            )
+            check(result == (source_layout, target_layout))
+
+            compatibility["guid"] = str(uuid.uuid4())
+            try:
+                m._inspect_apply_disks(
+                    plan,
+                    str(source_path),
+                    str(target_path),
+                    fixture=True,
+                )
+            except ValueError as exc:
+                check("compatibility GUID" in str(exc))
+            else:
+                raise AssertionError("Apply accepted an unexpected source profile")
+            compatibility["guid"] = m.SOURCE_GUIDS["GBRUNCH"]
+
+            with target_path.open("r+b") as stream:
+                stream.seek(m.MiB + 3)
+                stream.write(b"-FVE-FS-")
+            try:
+                m._inspect_apply_disks(
+                    plan,
+                    str(source_path),
+                    str(target_path),
+                    fixture=True,
+                )
+            except ValueError as exc:
+                check("BitLocker" in str(exc))
+            else:
+                raise AssertionError("Apply accepted a newly BitLocker-protected target")
+
+            with target_path.open("r+b") as stream:
+                stream.seek(m.MiB + 3)
+                stream.write(b"NTFS    ")
+            plan["windows_guids"] = [str(uuid.uuid4())]
+            try:
+                m._inspect_apply_disks(
+                    plan,
+                    str(source_path),
+                    str(target_path),
+                    fixture=True,
+                )
+            except ValueError as exc:
+                check("Windows partition identity" in str(exc))
+            else:
+                raise AssertionError("Apply accepted a changed Windows partition identity")
+        finally:
+            apply_engine.identity = original_identity
+            apply_engine.read_layout = original_read_layout
+            plan_engine.sha_range = original_sha_range
+            apply_engine.validate_plan_layout = original_validate_plan_layout
+
+
+verify_installer_apply_rechecks_os_profile()
+
+
+
+
+
+def verify_installer_apply_helpers():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-apply-helper-") as td:
+        root = pathlib.Path(td)
+        plan = {
+            "source": {"path": str(root / "source.raw")},
+            "target": {"path": str(root / "target.raw")},
+            "fixture": True,
+        }
+        plan["plan_sha256"] = m.digest(plan)
+
+        log = root / "confirmed-install"
+        source, target = m._validate_apply_request(
+            plan,
+            log,
+            "INSTALL " + plan["plan_sha256"][:12],
+            fixture=True,
+        )
+        check(source == plan["source"]["path"])
+        check(target == plan["target"]["path"])
+        check(log.is_dir())
+        check(json.loads((log / "plan.json").read_text()) == plan)
+
+        rejected_log = root / "rejected-install"
+        try:
+            m._validate_apply_request(
+                plan,
+                rejected_log,
+                "INSTALL wrong-confirmation",
+                fixture=True,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Mismatched installation confirmation was accepted")
+        check(not rejected_log.exists())
+
+        asset_directory = root / "custom-installer-assets"
+        preparation_log = root / "preparation"
+        preparation_log.mkdir()
+        observed = {}
+        original_prepare = apply_engine.prepare_payloads
+
+        def fake_prepare(plan_arg, log_arg, assets_arg, layout_arg):
+            observed["plan"] = plan_arg
+            observed["log"] = log_arg
+            observed["assets"] = assets_arg
+            observed["layout"] = layout_arg
+            return {"EFI-SYSTEM": root / "prepared-efi.fat"}
+
+        apply_engine.prepare_payloads = fake_prepare
+        source_layout = {"parts": []}
+        try:
+            payloads, state = m._prepare_apply_payloads(
+                plan,
+                preparation_log,
+                asset_directory,
+                source_layout,
+            )
+        finally:
+            apply_engine.prepare_payloads = original_prepare
+
+        check(observed["plan"] is plan)
+        check(observed["log"] == preparation_log)
+        check(observed["assets"] == asset_directory)
+        check(observed["layout"] is source_layout)
+        check(payloads["EFI-SYSTEM"] == root / "prepared-efi.fat")
+        check(state["phase"] == "preparing boot files")
+        check(json.loads((preparation_log / "status.json").read_text()) == state)
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-payload-cleanup-") as td:
+        root = pathlib.Path(td)
+        source_path = root / "source.raw"
+        source_path.write_bytes(b"source" * 128)
+        workspace = root / "prepared-workspace"
+        workspace.mkdir()
+        observed = {}
+        original_mkdtemp = m.tempfile.mkdtemp
+        original_check_output = m.subprocess.check_output
+
+        def make_workspace(**kwargs):
+            return str(workspace)
+
+        def fail_payload_command(*args, **kwargs):
+            raise RuntimeError("injected EFI preparation failure")
+
+        m.tempfile.mkdtemp = make_workspace
+        m.subprocess.check_output = fail_payload_command
+        try:
+            try:
+                m.prepare_payloads(
+                    {
+                        "source": {"path": str(source_path)},
+                        "fixture": True,
+                        "new_partitions": [
+                            {
+                                "source_name": "EFI-SYSTEM",
+                                "source_offset": 0,
+                                "source_bytes": 512,
+                                "bytes": 512,
+                            },
+                            {
+                                "source_name": "boot_a",
+                                "guid": "11111111-2222-4333-8444-555555555555",
+                            },
+                            {
+                                "source_name": "GBLOG",
+                                "bytes": 1024 * 1024,
+                            },
+                        ],
+                    },
+                    root,
+                    root,
+                    {
+                        "parts": [
+                            {
+                                "name": "boot_a",
+                                "guid": "11111111-2222-4333-8444-555555555555",
+                            }
+                        ],
+                    },
+                )
+            except RuntimeError as exc:
+                check("injected EFI preparation failure" in str(exc))
+            else:
+                raise AssertionError("EFI preparation failure was not propagated")
+        finally:
+            m.tempfile.mkdtemp = original_mkdtemp
+            m.subprocess.check_output = original_check_output
+        check(not workspace.exists(), "Failed EFI preparation leaked its workspace")
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-payload-cleanup-success-") as td:
+        workspace = pathlib.Path(td) / "images"
+        workspace.mkdir()
+        efi_image = workspace / "efi.fat"
+        log_image = workspace / "log.fat"
+        efi_image.write_bytes(b"efi")
+        log_image.write_bytes(b"log")
+        m._cleanup_payloads({"EFI-SYSTEM": efi_image, "GBLOG": log_image})
+        check(not workspace.exists(), "Prepared payload workspace was not removed")
+
+    boot_output = (
+        "BootCurrent: 0001\n"
+        "Boot0001* Windows Boot Manager\n"
+        "Boot000A  GBRUNCH\n"
+        "BootOrder: 0001,000A\n"
+    )
+    check(m._boot_order(boot_output) == "0001,000A")
+    check(m._boot_entry_ids(boot_output) == {"0001", "000A"})
+
+
+verify_installer_apply_helpers()
+
+
+def verify_native_builder_mbr_update():
+    original = bytearray(512)
+    original[450] = 0xEE
+    original[510:512] = b"\x55\xaa"
+    original_snapshot = bytes(original)
+
+    last_lba = 0x12345678
+    updated = native_builder._protective_mbr_with_disk_size(
+        original,
+        last_lba,
+    )
+    check(bytes(original) == original_snapshot)
+    check(updated[458:462] == last_lba.to_bytes(4, "little"))
+    check(updated[:458] == original[:458])
+    check(updated[462:] == original[462:])
+
+    saturated = native_builder._protective_mbr_with_disk_size(
+        original,
+        0x1_0000_0000,
+    )
+    check(
+        saturated[458:462] == (0xFFFFFFFF).to_bytes(4, "little")
+    )
+
+    invalid = bytearray(original)
+    invalid[450] = 0
+    try:
+        native_builder._protective_mbr_with_disk_size(invalid, last_lba)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid protective MBR was accepted")
+
+
+verify_native_builder_mbr_update()
+
+
+def verify_hp_diagnostic_module_closure():
+    import lzma
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-module-closure-") as td:
+        root = pathlib.Path(td)
+        module_index = {}
+        for name in ("dep", "core", "usb"):
+            path = root / (name + ".ko.xz")
+            path.write_bytes(lzma.compress(name.encode()))
+            module_index[name] = path
+
+        original_reader = hp_builder.read_module_info
+
+        def fixture_modinfo(module_bytes):
+            module_name = module_bytes.decode()
+            dependencies = {"dep": "", "core": "dep", "usb": "core"}
+            return ["depends=" + dependencies[module_name]]
+
+        hp_builder.read_module_info = fixture_modinfo
+        try:
+            selected, load_order = hp_builder.select_module_closure(
+                ["core"],
+                module_index,
+            )
+            check(load_order == ["dep", "core"])
+            selected, load_order = hp_builder.select_module_closure(
+                ["usb"],
+                module_index,
+                selected,
+                load_order,
+            )
+        finally:
+            hp_builder.read_module_info = original_reader
+
+        check(load_order == ["dep", "core", "usb"])
+        check(set(selected) == {"dep", "core", "usb"})
+        check(selected["dep"][0] == "dep.ko")
+
+
+verify_hp_diagnostic_module_closure()
+
+
+def verify_installer_usb_gpt_image():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-installer-gpt-") as td:
+        root = pathlib.Path(td)
+        efi_payload = root / "efi.fat"
+        log_payload = root / "logs.fat"
+        efi_bytes = b"E" * (1 << 20)
+        log_bytes = b"L" * (1 << 20)
+        efi_payload.write_bytes(efi_bytes)
+        log_payload.write_bytes(log_bytes)
+
+        partitions = [
+            {
+                "name": "GBINSTALL_E",
+                "guid": "4fe080cf-cb3e-4bd2-96f8-944140950d72",
+                "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                "offset": 1 << 20,
+                "bytes": 1 << 20,
+                "file": str(efi_payload),
+            },
+            {
+                "name": "GBINSTALL",
+                "guid": "3718f757-a9fb-4556-a10d-a7907eafda47",
+                "type": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                "offset": 3 << 20,
+                "bytes": 1 << 20,
+                "file": str(log_payload),
+            },
+        ]
+        image = root / "installer.raw"
+        installer_builder.gpt_image(image, partitions, 8 << 20)
+        layout = disk.read_layout(image)
+
+        check(
+            [part["name"] for part in layout["parts"]]
+            == ["GBINSTALL_E", "GBINSTALL"]
+        )
+        check(layout["parts"][0]["offset"] == 1 << 20)
+        check(layout["parts"][1]["offset"] == 3 << 20)
+        check(image.stat().st_size == 8 << 20)
+        with image.open("rb") as stream:
+            stream.seek(1 << 20)
+            check(stream.read(len(efi_bytes)) == efi_bytes)
+            stream.seek(3 << 20)
+            check(stream.read(len(log_bytes)) == log_bytes)
+
+
+verify_installer_usb_gpt_image()
+
+
+def verify_external_ssd_target_validation():
+    mib = external_updater.MiB
+    partitions = [
+        {
+            "name": "GBRUNCH",
+            "guid": external_updater.BASE_GUIDS["GBRUNCH"],
+            "offset": 1 * mib,
+            "bytes": 64 * mib,
+        },
+        {
+            "name": "GBVENDOR",
+            "guid": external_updater.BASE_GUIDS["GBVENDOR"],
+            "offset": 65 * mib,
+            "bytes": 16 * mib,
+        },
+        {
+            "name": "GBLOG",
+            "guid": external_updater.LOG_GUID,
+            "offset": 81 * mib,
+            "bytes": 256 * mib,
+        },
+    ]
+    result = {
+        "partitions": partitions,
+        "source_ssd_readonly": True,
+        "graphics_av_checks_passed": True,
+    }
+
+    version_7 = external_updater.validate_targets(
+        result,
+        64 * mib,
+        8 * mib,
+        7,
+    )
+    check(list(version_7) == ["GBRUNCH", "GBVENDOR", "GBLOG"])
+
+    version_5 = external_updater.validate_targets(
+        result,
+        64 * mib,
+        8 * mib,
+        5,
+    )
+    check(list(version_5) == ["GBRUNCH", "GBVENDOR"])
+
+    overlapping = dict(result)
+    overlapping["partitions"] = [dict(part) for part in partitions]
+    overlapping["partitions"][1]["offset"] = 64 * mib
+    try:
+        external_updater.validate_targets(
+            overlapping,
+            64 * mib,
+            8 * mib,
+            7,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Overlapping update partitions were accepted")
+
+    bad_log_geometry = dict(result)
+    bad_log_geometry["partitions"] = [dict(part) for part in partitions]
+    bad_log_geometry["partitions"][2]["bytes"] = 128 * mib
+    try:
+        external_updater.validate_targets(
+            bad_log_geometry,
+            64 * mib,
+            8 * mib,
+            7,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Unexpected GBLOG geometry was accepted")
+
+
+verify_external_ssd_target_validation()
+
+
+def verify_compat_probe_gpt_extension():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-compat-extension-") as td:
+        root = pathlib.Path(td)
+        base = root / "recovery.raw"
+        filesystem = root / "compat.ext4"
+        make_gpt_fixture(base, 128)
+        filesystem.write_bytes(b"C" * (1 << 20))
+
+        extension = compat_probe_builder.create_gpt_extension(base, filesystem)
+        check(extension["partition"]["name"] == "GBRUNCH")
+        check(extension["partition"]["offset"] == base.stat().st_size)
+        check(extension["partition"]["bytes"] == filesystem.stat().st_size)
+
+        updated_image = root / "recovery-view.raw"
+        shutil.copyfile(base, updated_image)
+        with updated_image.open("r+b") as image:
+            image.truncate(extension["disk_bytes"])
+            image.seek(0)
+            image.write(extension["mbr"])
+            image.seek(512)
+            image.write(extension["primary_header"])
+            image.seek(extension["table_lba"] * 512)
+            image.write(extension["table"])
+            image.seek(
+                (extension["last_lba"] - extension["table_sectors"]) * 512
+            )
+            image.write(extension["table"])
+            image.seek(extension["last_lba"] * 512)
+            image.write(extension["backup_header"])
+            image.seek(extension["partition"]["offset"])
+            image.write(filesystem.read_bytes())
+
+        updated_layout = disk.read_layout(updated_image)
+        check([part["name"] for part in updated_layout["parts"]] == ["GBRUNCH"])
+        check(updated_layout["parts"][0]["guid"] == extension["partition"]["guid"])
+        check(updated_layout["parts"][0]["bytes"] == filesystem.stat().st_size)
+        check(disk.read_layout(base)["parts"] == [])
+        with updated_image.open("rb") as image:
+            image.seek(extension["partition"]["offset"])
+            check(image.read(filesystem.stat().st_size) == filesystem.read_bytes())
+
+
+check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
+check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
+check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
+check(m.next_free_gpt_index is disk.next_free_gpt_index, "Installer GPT allocator facade differs from the shared allocator")
+
+def verify_disk_layer_dependency_direction():
+    import ast
+
+    def imported_modules(relative):
+        tree=ast.parse((ROOT/relative).read_text(),filename=relative)
+        result=set()
+        for node in ast.walk(tree):
+            if isinstance(node,ast.Import):
+                result.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node,ast.ImportFrom) and node.module:
+                result.add(node.module.split(".")[0])
+        return result
+
+    disk_imports=imported_modules("tools/disk_layout.py")
+    inspector_imports=imported_modules("tools/inspect_recovery.py")
+    installer_imports=imported_modules("tools/dualboot_installer.py")
+    plan_imports=imported_modules("tools/installer_plan.py")
+    apply_imports=imported_modules("tools/installer_apply.py")
+    check("disk_layout" in plan_imports,
+          "Installer plan must use the shared GPT format layer")
+    check("installer_plan" in apply_imports,
+          "Installer apply must consume the planning layer")
+    check("dualboot_installer" not in plan_imports | apply_imports,
+          "Installer implementation layers must not import the CLI facade")
+    check(not ({"installer_plan", "installer_apply", "dualboot_installer"} & disk_imports),
+          "GPT format layer must not depend on installer policy or orchestration")
+
+    def imported_from(relative, module_name):
+        tree=ast.parse((ROOT/relative).read_text(),filename=relative)
+        names=set()
+        for node in ast.walk(tree):
+            if isinstance(node,ast.ImportFrom) and node.module == module_name:
+                names.update(alias.name for alias in node.names)
+        return names
+
+    assembler_disk_names=imported_from("tools/assemble_native_android.py","disk_layout")
+    assembler_inspector_names=imported_from("tools/assemble_native_android.py","inspect_recovery")
+    check("u32" in assembler_disk_names,
+          "Native Android assembler must import integer readers from the GPT utility layer")
+    check("u32" not in assembler_inspector_names,
+          "Recovery inspector must not act as a pass-through for GPT utility names")
+
+    check(not (disk_imports & {
+        "dualboot_installer","inspect_recovery","toolbox_source",
+        "assemble_native_android","assemble_external_lab","build_vendor_view",
+    }),"Low-level GPT layer depends on a workflow module")
+    check("dualboot_installer" not in inspector_imports,
+          "Recovery inspector must not import the installer")
+    check("inspect_recovery" not in installer_imports,
+          "Installer must not import the recovery inspector")
+
+verify_disk_layer_dependency_direction()
+check(m.next_free_gpt_index(bytearray(128*128),128)==1)
+check(m.next_free_gpt_index(bytearray(128*128),128,reserved=(1,2))==3)
+try:
+ m.next_free_gpt_index(bytearray(128*128),128,reserved=range(1,129))
+except ValueError:
+ pass
+else:
+ raise AssertionError("Full GPT table did not fail closed")
+with tempfile.TemporaryDirectory(prefix="gbrunch-sha-file-test-") as td:
+ test_file=pathlib.Path(td)/"payload.bin"
+ test_file.write_bytes(b"shared-file-hash-test"*4096)
+ check(m.sha_file(test_file)==hashlib.sha256(test_file.read_bytes()).hexdigest())
+
+def make_gpt_fixture(path,entry_count,hybrid=False,extra_sectors=0):
+    entry_size=128
+    entries=bytearray(entry_count*entry_size)
+    table_sectors=len(entries)//512
+    sectors=8192
+    backup_lba=sectors-1
+    backup_table_lba=backup_lba-table_sectors
+    first_usable=2+table_sectors
+    last_usable=backup_table_lba-1
+    disk_guid=uuid.uuid4().bytes_le
+
+    mbr=bytearray(512)
+    mbr[446+4]=0xee
+    struct.pack_into("<II",mbr,446+8,1,min(sectors-1,0xffffffff))
+    if hybrid:
+        mbr[462+4]=0x07
+        struct.pack_into("<II",mbr,462+8,first_usable+1,8)
+    mbr[510:512]=b"\x55\xaa"
+
+    def header(current,backup,entries_lba):
+        data=bytearray(512)
+        data[:8]=b"EFI PART"
+        struct.pack_into("<I",data,8,0x00010000)
+        struct.pack_into("<I",data,12,92)
+        struct.pack_into("<QQQQ",data,24,current,backup,first_usable,last_usable)
+        data[56:72]=disk_guid
+        struct.pack_into("<QIII",data,72,entries_lba,entry_count,entry_size,zlib.crc32(entries))
+        struct.pack_into("<I",data,16,0)
+        struct.pack_into("<I",data,16,zlib.crc32(data[:92]))
+        return data
+
+    primary=header(1,backup_lba,2)
+    backup=header(backup_lba,1,backup_table_lba)
+    with path.open("wb") as image:
+        image.truncate((sectors+extra_sectors)*512)
+        image.seek(0);image.write(mbr)
+        image.seek(512);image.write(primary)
+        image.seek(1024);image.write(entries)
+        image.seek(backup_table_lba*512);image.write(entries)
+        image.seek(backup_lba*512);image.write(backup)
+
+
+def verify_shared_gpt_layout():
+    for count in (128,248):
+        with tempfile.TemporaryDirectory(prefix="gbrunch-gpt-fixture-") as td:
+            image=pathlib.Path(td)/"disk.raw"
+            make_gpt_fixture(image,count)
+            parsed=m.read_layout(image,allowed_entry_counts=(128,248))
+            check(parsed["table_sectors"]==count*128//512)
+            check(parsed["backup"]==8191)
+            check(parsed["tail"][:len(parsed["table"])]==parsed["table"])
+
+            make_gpt_fixture(image,count,hybrid=True)
+            try:
+                m.read_layout(image,allowed_entry_counts=(128,248))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Hybrid MBR passed the strict internal-disk policy")
+            relaxed=m.read_layout(
+                image,allowed_entry_counts=(128,248),allow_hybrid_mbr=True
+            )
+            check(relaxed["table_sectors"]==count*128//512)
+
+            if count==128:
+                make_gpt_fixture(image,count,extra_sectors=8192)
+                try:
+                    m.read_layout(image,allowed_entry_counts=(128,248))
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("ISO GPT backup at image end was accepted as whole-disk GPT")
+                iso_layout=m.read_layout(
+                    image,allowed_entry_counts=(128,248),require_backup_at_end=False
+                )
+                check(iso_layout["backup"]==8191)
+                expanded=m.gpt_payload(
+                    iso_layout,
+                    [dict(index=1,type_guid="0fc63daf-8483-4772-8e79-3d69d8477de4",
+                          guid=str(uuid.uuid4()),offset=1<<20,bytes=1<<20,
+                          attributes=0,name="GBWORK")],
+                    disk_bytes=(8192+8192)*512,
+                )
+                _,primary,backup=expanded
+                new_last=8192+8192-1
+                check(struct.unpack_from("<Q",primary,32)[0]==new_last)
+                check(struct.unpack_from("<Q",backup,72)[0]==new_last-iso_layout["table_sectors"])
+                make_gpt_fixture(image,count)
+
+verify_shared_gpt_layout()
+verify_compat_probe_gpt_extension()
+
+
+
+
+def verify_vendor_builder_uses_shared_gpt_writer():
+    import importlib.util
+    builder_path=ROOT/"tools/build_vendor_view.py"
+    spec=importlib.util.spec_from_file_location("gbrunch_vendor_builder",builder_path)
+    builder=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-vendor-gpt-") as td:
+        image=pathlib.Path(td)/"parent.raw"
+        make_gpt_fixture(image,128)
+        old=m.read_layout(image)
+        vendor_start,backup_lba,mbr,header,table,backup,table_lba=builder.build_vendor_gpt(
+            bytearray(old["mbr"]),bytearray(old["header"]),bytearray(old["table"]),
+            2,128,128,2<<20,image.stat().st_size
+        )
+        new_entry=table[:128]
+        first,last=struct.unpack_from("<QQ",new_entry,32)
+        table_sectors=len(table)//512
+        check(first==vendor_start)
+        check(last>=first)
+        check(struct.unpack_from("<Q",header,48)[0]==last)
+        check(backup_lba==last+table_sectors+1)
+        check(struct.unpack_from("<Q",backup,72)[0]==backup_lba-table_sectors)
+        header_copy=bytearray(header[:struct.unpack_from("<I",header,12)[0]])
+        stored_header_crc=struct.unpack_from("<I",header,16)[0]
+        header_copy[16:20]=bytes(4)
+        check(zlib.crc32(header_copy)==stored_header_crc)
+        check(zlib.crc32(table)==struct.unpack_from("<I",header,88)[0])
+        check(struct.unpack_from("<I",mbr,458)[0]==backup_lba)
+
+verify_vendor_builder_uses_shared_gpt_writer()
+
+def verify_external_lab_partition_append():
+    import assemble_external_lab
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-external-gpt-") as td:
+        image=pathlib.Path(td)/"source.raw"
+        make_gpt_fixture(image,128)
+        layout=m.read_layout(image)
+        offset=4<<20
+        size=1<<20
+        result=assemble_external_lab.append_gpt_partition(
+            layout,"GBRUNCH","0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "4ab7c001-7400-4bab-b412-43cbd52b9fb1",offset,size
+        )
+        check(result["first_lba"]==offset//512)
+        check(result["last_lba"]==(offset+size)//512-1)
+        check(result["backup_lba"]==result["last_lba"]+len(result["table"])//512+1)
+        check(result["backup_table_lba"]==result["backup_lba"]-len(result["table"])//512)
+        check(struct.unpack_from("<I",result["mbr"],458)[0]==result["backup_lba"])
+        check(zlib.crc32(result["table"])==struct.unpack_from("<I",result["header"],88)[0])
+        backup_copy=bytearray(result["backup_header"][:92])
+        crc=struct.unpack_from("<I",backup_copy,16)[0]
+        backup_copy[16:20]=bytes(4)
+        check(zlib.crc32(backup_copy)==crc)
+
+verify_external_lab_partition_append()
+
+
+
+
+
+def verify_build_scripts_are_import_safe():
+    import importlib.util
+    import tempfile
+    scripts = [
+        ROOT / "tools/disk_layout.py",
+        ROOT / "tools/installer_plan.py",
+        ROOT / "tools/installer_apply.py",
+        ROOT / "tools/build_vendor_view.py",
+        ROOT / "tools/prepare_cuttlefish.py",
+        ROOT / "tools/stage_security.py",
+        ROOT / "tools/prepare_recovery.py",
+        ROOT / "tools/prepare_standalone_guest.py",
+        ROOT / "tools/build_standalone_assets.py",
+        ROOT / "tools/prepare_standalone_usb_macos.py",
+        ROOT / "tools/prepare_external_lab_assets.py",
+        ROOT / "tools/prepare_native_assets.py",
+        ROOT / "tools/assemble_external_lab.py",
+        ROOT / "tools/assemble_native_android.py",
+        ROOT / "tools/build_hp_diagnostics.py",
+        ROOT / "tools/build_installer_usb.py",
+        ROOT / "tools/build_compat_probe.py",
+        ROOT / "tools/update_external_ssd_macos.py",
+        ROOT / "tools/prepare_native_android_gpu.py",
+        ROOT / "tools/toolbox_source.py",
+        ROOT / "tools/update_external_ssd_macos.py",
+        ROOT / "tools/maintain_userdata_guest.py",
+        ROOT / "tools/build_wifi_v7.py",
+        ROOT / "tools/package_compat_update.py",
+        ROOT / "tools/package_userdata.py",
+        ROOT / "tools/package_installer.py",
+        ROOT / "tools/bootstrap.py",
+    ]
+    for path in scripts:
+        spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        entrypoint = {"toolbox_source.py": "local_source", "disk_layout.py": "gpt", "prepare_native_android_gpu.py": "build"}.get(path.name, "main")
+        check(callable(getattr(module, entrypoint, None)),
+              f"{path.name} has no {entrypoint}()")
+ 
+verify_build_scripts_are_import_safe()
+
+def verify_write_critical_files_do_not_use_assert():
+    import ast
+
+    critical = [
+        "tools/disk_layout.py",
+        "tools/inspect_recovery.py",
+        "tools/prepare_recovery.py",
+        "tools/dualboot_installer.py",
+        "tools/installer_plan.py",
+        "tools/installer_apply.py",
+        "tools/update_external_ssd_macos.py",
+        "tools/maintain_userdata_guest.py",
+        "tools/assemble_native_android.py",
+        "tools/assemble_external_lab.py",
+        "tools/prepare_native_assets.py",
+        "tools/prepare_cuttlefish.py",
+        "tools/stage_security.py",
+        "tools/maintain_external_ssd_macos.py",
+        "tools/installer_console.py",
+        "tools/toolbox_source.py",
+        "toolkit/live/root/opt/gbrunch/storage.py",
+        "toolkit/live/root/opt/gbrunch/trial.py",
+    ]
+    offenders = []
+    for relative in critical:
+        source = (ROOT / relative).read_text()
+        tree = ast.parse(source, filename=relative)
+        offenders.extend(
+            f"{relative}:{node.lineno}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assert)
+        )
+    check(
+        not offenders,
+        "Optimizer-sensitive assert statements in write-critical code: "
+        + ", ".join(offenders),
+    )
+
+verify_write_critical_files_do_not_use_assert()
+
+def verify_userdata_gpt_payload():
+    import maintain_userdata_guest
+
+    entry_size=128
+    table=bytearray(128*entry_size)
+    parts=[]
+    definitions=[
+        ("userdata",maintain_userdata_guest.USER_GUID,14598275072,4336885760),
+        ("GBRUNCH",maintain_userdata_guest.EXTRA_GUIDS["GBRUNCH"],20<<30,64<<20),
+        ("GBVENDOR",maintain_userdata_guest.EXTRA_GUIDS["GBVENDOR"],21<<30,8<<30),
+        ("GBLOG",maintain_userdata_guest.EXTRA_GUIDS["GBLOG"],29<<30,256<<20),
+    ]
+    for index,(name,guid,offset,size) in enumerate(definitions,1):
+        entry=bytearray(entry_size)
+        entry[:16]=uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4").bytes_le
+        entry[16:32]=uuid.UUID(guid).bytes_le
+        struct.pack_into("<QQQ",entry,32,offset//512,(offset+size)//512-1,0)
+        encoded=name.encode("utf-16le")
+        entry[56:56+len(encoded)]=encoded
+        table[(index-1)*entry_size:index*entry_size]=entry
+        parts.append(dict(index=index,name=name,guid=guid,offset=offset,bytes=size))
+
+    last_lba=(128<<30)//512-1
+    header=bytearray(512)
+    header[:8]=b"EFI PART"
+    struct.pack_into("<I",header,8,0x00010000)
+    struct.pack_into("<I",header,12,92)
+    struct.pack_into("<QQQQ",header,24,1,last_lba,34,last_lba-33)
+    header[56:72]=uuid.uuid4().bytes_le
+    struct.pack_into("<QIII",header,72,2,128,128,zlib.crc32(table))
+    struct.pack_into("<I",header,16,0)
+    struct.pack_into("<I",header,16,zlib.crc32(header[:92]))
+    mbr=bytearray(512)
+    mbr[450]=0xEE
+    mbr[510:512]=b"\x55\xaa"
+
+    start=40<<30
+    size=64<<30
+    new_table,new_header,backup,new_mbr,sectors=maintain_userdata_guest.build_userdata_gpt(
+        parts,parts[0],mbr,header,table,last_lba,start,size
+    )
+    check(new_table[128:]==table[128:],"Non-userdata GPT entries changed.")
+    check(struct.unpack_from("<QQ",new_table,32)==(start//512,(start+size)//512-1))
+    check(struct.unpack_from("<Q",new_header,48)[0]==last_lba-sectors-1)
+    check(struct.unpack_from("<I",new_mbr,458)[0]==last_lba)
+
+    header_copy=bytearray(new_header[:92])
+    header_crc=struct.unpack_from("<I",header_copy,16)[0]
+    header_copy[16:20]=bytes(4)
+    check(zlib.crc32(header_copy)==header_crc,"New primary GPT header CRC mismatch.")
+    check(zlib.crc32(new_table)==struct.unpack_from("<I",new_header,88)[0],
+          "New primary GPT table CRC mismatch.")
+
+    backup_copy=bytearray(backup[:92])
+    backup_crc=struct.unpack_from("<I",backup_copy,16)[0]
+    backup_copy[16:20]=bytes(4)
+    check(zlib.crc32(backup_copy)==backup_crc,"New backup GPT header CRC mismatch.")
+    check(struct.unpack_from("<Q",backup,72)[0]==last_lba-sectors,
+          "New backup GPT table LBA mismatch.")
+
+verify_userdata_gpt_payload()
+
+def verify_sparse_super_reader():
+    import prepare_cuttlefish
+
+    def chunk(kind, data, blocks):
+        return struct.pack("<HHII",kind,0,blocks,12+len(data))+data
+
+    raw=b"abcd"
+    fill=b"WXYZ"
+    image_bytes=(
+        struct.pack("<IHHHHIIII",0xED26FF3A,1,0,28,12,4,3,3,0)
+        +chunk(0xCAC1,raw,1)
+        +chunk(0xCAC2,fill,1)
+        +chunk(0xCAC3,b"",1)
+    )
+    with tempfile.TemporaryDirectory(prefix="gbrunch-sparse-super-") as td:
+        image=pathlib.Path(td)/"super.sparse"
+        image.write_bytes(image_bytes)
+        chunks=prepare_cuttlefish.read_sparse_super(image)
+        with image.open("rb") as stream:
+            sparse=prepare_cuttlefish.SparseSuper(stream,chunks)
+            check(sparse.read(12)==b"abcdWXYZ"+bytes(4))
+            sparse.seek(4)
+            check(sparse.read(4)==b"WXYZ")
+
+        malformed=bytearray(image_bytes)
+        struct.pack_into("<I",malformed,28+8,12)
+        image.write_bytes(malformed)
+        try:
+            prepare_cuttlefish.read_sparse_super(image)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Malformed RAW sparse chunk was accepted")
+
+verify_sparse_super_reader()
+
+if '--helpers-only' in sys.argv:
+ print('GBRUNCH_CORE_HELPERS_PASS')
+ raise SystemExit(0)
 assert pathlib.Path('/sys/class/dmi/id/sys_vendor').read_text().strip()=='QEMU'
 target='/dev/nvme0n1';meta=m.identity(target);assert meta['serial']=='GBRUNCH_TEST_BLOCK' and meta['bytes']==64*m.GiB
 sources=[]

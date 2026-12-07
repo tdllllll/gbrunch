@@ -1,49 +1,155 @@
 #!/usr/bin/env python3
 """VM-only independent compatibility partition on a QCOW2 recovery view.
+
 Original partition extents and bytes stay in the read-only backing image.
 Not an external-drive installer; disables data encryption for diagnosis only.
 """
-import hashlib,json,os,pathlib,shutil,struct,subprocess,uuid,zlib
-from inspect_recovery import gpt
-ROOT=pathlib.Path(__file__).resolve().parents[1]
-build=pathlib.Path(os.environ.get('GBRUNCH_COMPAT_BUILD_DIR',str(ROOT/'build/compat-probe'))).resolve()
-assert str(build).startswith(str(ROOT/'build')+'/'),'Compatibility output must stay in the Work build directory'
-build.mkdir(parents=True,exist_ok=True)
-stage=build/'files'; stage.mkdir(exist_ok=True)
-(stage/'logs').mkdir(exist_ok=True)
-radio=ROOT/'downloads/hp-radio-firmware'
-for name in ['iwlwifi-ma-b0-gf-a0-89.ucode','intel/ibt-0180-0041.sfi','intel/ibt-0180-0041.ddc']:
-    dest=stage/'firmware'/name;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(radio/name,dest)
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import struct
+import subprocess
 
-local=ROOT/'tools/local'; env=os.environ.copy()
-env['LD_LIBRARY_PATH']=str(local/'usr/lib/x86_64-linux-gnu')
-q=ROOT/'build/qemu11'
-base=ROOT/'downloads/ruby-recovery.raw'
-# All paths written are owned build artifacts, never the recovery base.
-key=ROOT/'extracted/cuttlefish-x86/com.android.hardware.keymint.rust_nonsecure/payload'
-gate=ROOT/'extracted/cuttlefish-x86/com.android.hardware.gatekeeper.nonsecure/payload'
-boot=ROOT/'extracted/cuttlefish-x86/com.android.hardware.boot/payload'
-for donor,label in [(key,'keymint'),(gate,'gatekeeper'),(boot,'boot')]:
-    for sub in ['bin','lib64']:
-        if (donor/sub).exists(): shutil.copytree(donor/sub,stage/label/sub,dirs_exist_ok=True)
-# Explicit imports suppress board and firmware actions before parsing.
-exclude={'gscutil.rc','gscd.rc','gscutil-executor.rc','check_tpm_clear.rc',
-'desktop-trusty_security_vm_launcher.rc','android.hardware.security.keymint-service.desktop_trusty_system_vm.rc',
-'android.hardware.gatekeeper-service.trusty.rc','android.hardware.security.secretkeeper.trusty.desktop.rc',
-'android.hardware.weaver-service.android-desktop.rc',
-'fwupd.rc','android.hardware.boot-service.android-desktop.rc','init.fatcat.rc','init.ruby.rc',
-'init.insmod.rc','init.get_variant.rc','init.set_power_symlinks.rc','init.set_pnp_config.rc',
-'init.common.rc','recovery-refresh.rc','flashrom.rc','update_engine.rc','update_verifier.rc','desktop_kernel_max_rollforward_boot.rc','futility-executor.rc','fwtool.rc','vboot.rc','vpd.rc','init.regdom.rc'}
-imports=['import /system/etc/init/hw/init.rc']
-records=[]
-for folder,prefix in [('system_a-files/system/etc/init','/system/etc/init'),
- ('system_ext_a-files/etc/init','/system_ext/etc/init'),('vendor_a-files/etc/init','/vendor/etc/init')]:
-    for path in sorted((ROOT/'extracted/ruby'/folder).glob('*.rc')):
-        records.append({'path':prefix+'/'+path.name,'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'excluded':path.name in exclude})
-        if path.name not in exclude: imports.append('import '+prefix+'/'+path.name)
-imports+=['import /product/etc/init','import /odm/etc/init']
-patch=next(x.split('=',1)[1] for x in (ROOT/'extracted/ruby/vendor_a-files/build.prop').read_text().splitlines() if x.startswith('ro.vendor.boot_security_patch='))
-rc='\n'.join(imports)+'''
+from disk_layout import (
+    gpt_payload,
+    next_free_gpt_index,
+    read_layout,
+    require,
+)
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+MiB = 1 << 20
+COMPAT_TYPE_GUID = "0fc63daf-8483-4772-8e79-3d69d8477de4"
+COMPAT_PARTITION_GUID = "4ab7c001-7400-4bab-b412-43cbd52b9fb1"
+
+
+EXCLUDED_INIT_FILES = {
+    "gscutil.rc",
+    "gscd.rc",
+    "gscutil-executor.rc",
+    "check_tpm_clear.rc",
+    "desktop-trusty_security_vm_launcher.rc",
+    "android.hardware.security.keymint-service.desktop_trusty_system_vm.rc",
+    "android.hardware.gatekeeper-service.trusty.rc",
+    "android.hardware.security.secretkeeper.trusty.desktop.rc",
+    "android.hardware.weaver-service.android-desktop.rc",
+    "fwupd.rc",
+    "android.hardware.boot-service.android-desktop.rc",
+    "init.fatcat.rc",
+    "init.ruby.rc",
+    "init.insmod.rc",
+    "init.get_variant.rc",
+    "init.set_power_symlinks.rc",
+    "init.set_pnp_config.rc",
+    "init.common.rc",
+    "recovery-refresh.rc",
+    "flashrom.rc",
+    "update_engine.rc",
+    "update_verifier.rc",
+    "desktop_kernel_max_rollforward_boot.rc",
+    "futility-executor.rc",
+    "fwtool.rc",
+    "vboot.rc",
+    "vpd.rc",
+    "init.regdom.rc",
+}
+
+
+def run(*args, **kwargs):
+    return subprocess.run(
+        [str(argument) for argument in args],
+        check=True,
+        **kwargs,
+    )
+
+
+def resolve_build_directory():
+    build_dir = pathlib.Path(
+        os.environ.get(
+            "GBRUNCH_COMPAT_BUILD_DIR",
+            str(ROOT / "build/compat-probe"),
+        )
+    ).resolve()
+    allowed_root = (ROOT / "build").resolve()
+    require(
+        str(build_dir).startswith(str(allowed_root) + os.sep),
+        "Compatibility output must stay in the Work build directory",
+    )
+    return build_dir
+
+
+def build_environment(local_tools):
+    environment = os.environ.copy()
+    environment["LD_LIBRARY_PATH"] = str(
+        local_tools / "usr/lib/x86_64-linux-gnu"
+    )
+    return environment
+
+
+def copy_donor_binaries(stage, donor_images):
+    for donor, label in donor_images:
+        for directory in ("bin", "lib64"):
+            source = donor / directory
+            if source.exists():
+                shutil.copytree(
+                    source,
+                    stage / label / directory,
+                    dirs_exist_ok=True,
+                )
+
+
+def collect_init_imports(root):
+    """Record every source init fragment and include only policy-approved ones."""
+    imports = ["import /system/etc/init/hw/init.rc"]
+    records = []
+    source_folders = (
+        ("system_a-files/system/etc/init", "/system/etc/init"),
+        ("system_ext_a-files/etc/init", "/system_ext/etc/init"),
+        ("vendor_a-files/etc/init", "/vendor/etc/init"),
+    )
+    for relative_folder, destination_prefix in source_folders:
+        folder = root / "extracted/ruby" / relative_folder
+        for path in sorted(folder.glob("*.rc")):
+            records.append(
+                {
+                    "path": destination_prefix + "/" + path.name,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "excluded": path.name in EXCLUDED_INIT_FILES,
+                }
+            )
+            if path.name not in EXCLUDED_INIT_FILES:
+                imports.append(
+                    "import " + destination_prefix + "/" + path.name
+                )
+
+    imports.extend(
+        (
+            "import /product/etc/init",
+            "import /odm/etc/init",
+        )
+    )
+    return imports, records
+
+
+def read_security_patch_level(root):
+    build_properties = (
+        root / "extracted/ruby/vendor_a-files/build.prop"
+    ).read_text().splitlines()
+    return next(
+        line.split("=", 1)[1]
+        for line in build_properties
+        if line.startswith("ro.vendor.boot_security_patch=")
+    )
+
+
+def write_compat_init(stage, root, imports, patch_level):
+    """Write the experimental init policy and service definitions."""
+    init_config = (
+        "\n".join(imports)
+        + '''
 
 on early-init
     write /sys/module/firmware_class/parameters/path /oem/firmware
@@ -126,86 +232,384 @@ on boot
     start gbrunch.diagnostics
     start gbrunch.persistlogs
 '''
-rc=rc.replace('GBRUNCH_PATCH_LEVEL',patch)
-(stage/'init.gbrunch.rc').write_text(rc)
-shutil.copyfile(ROOT/'tools/android_persistlogs.sh',stage/'gbrunch-logger.sh')
-fstab=(ROOT/'extracted/ruby/vendor_boot_a/fragment-0-platform-files/first_stage_ramdisk/fstab.android-desktop').read_text()
-lines=[]
-for line in fstab.splitlines():
-    if 'voldmanaged=' in line:
-        continue  # Experimental boot must not auto-mount other disks.
-    if line.startswith('/dev/block/by-name/userdata '):
-        fields=line.split()
-        fields[4]=','.join(x for x in fields[4].split(',') if not x.startswith(('fileencryption=','keydirectory=')))
-        line=' '.join(fields)
-    lines.append(line)
-lines.append('/dev/block/by-name/GBRUNCH /oem ext4 ro wait,first_stage_mount')
-(stage/'fstab.android-desktop').write_text('\n'.join(lines)+'\n')
-(stage/'framework-manifest.xml').write_text('''<manifest version="9.0" type="framework">
+    )
+    init_config = init_config.replace(
+        "GBRUNCH_PATCH_LEVEL",
+        patch_level,
+    )
+    (stage / "init.gbrunch.rc").write_text(init_config)
+    shutil.copyfile(
+        root / "tools/android_persistlogs.sh",
+        stage / "gbrunch-logger.sh",
+    )
+
+
+def prepare_fstab_and_manifests(stage, root):
+    source_fstab = (
+        root
+        / "extracted/ruby/vendor_boot_a/fragment-0-platform-files/"
+        / "first_stage_ramdisk/fstab.android-desktop"
+    )
+    lines = []
+    for line in source_fstab.read_text().splitlines():
+        if "voldmanaged=" in line:
+            continue
+        if line.startswith("/dev/block/by-name/userdata "):
+            fields = line.split()
+            fields[4] = ",".join(
+                option
+                for option in fields[4].split(",")
+                if not option.startswith(
+                    ("fileencryption=", "keydirectory=")
+                )
+            )
+            line = " ".join(fields)
+        lines.append(line)
+
+    lines.append(
+        "/dev/block/by-name/GBRUNCH /oem ext4 ro wait,first_stage_mount"
+    )
+    (stage / "fstab.android-desktop").write_text(
+        "\n".join(lines) + "\n"
+    )
+
+    framework_manifest = '''<manifest version="9.0" type="framework">
 <hal format="hidl" max-level="8"><name>android.hidl.manager</name><transport>hwbinder</transport><fqname>@1.2::IServiceManager/default</fqname></hal>
 <hal format="hidl" max-level="8"><name>android.hidl.token</name><transport>hwbinder</transport><fqname>@1.0::ITokenManager/default</fqname></hal>
-</manifest>\n''')
-# Do not advertise an unavailable Weaver service: LockSettings otherwise waits
-# indefinitely on the main system_server thread and the watchdog restarts it.
-# The original vendor fragment stays intact under this independent bind mount.
-(stage/'weaver-manifest.xml').write_text('<manifest version="9.0" type="device"/>\n')
-(stage/'security-manifest.xml').write_text('''<manifest version="9.0" type="device">
+</manifest>\n'''
+    (stage / "framework-manifest.xml").write_text(framework_manifest)
+
+    # Do not advertise an unavailable Weaver service: LockSettings otherwise
+    # waits indefinitely on the main system_server thread and the watchdog
+    # restarts it. The original vendor fragment stays intact under this bind.
+    (stage / "weaver-manifest.xml").write_text(
+        '<manifest version="9.0" type="device"/>\n'
+    )
+
+    security_manifest = '''<manifest version="9.0" type="device">
 <hal format="aidl"><name>android.hardware.security.keymint</name><version>5</version><fqname>IKeyMintDevice/default</fqname></hal>
 <hal format="aidl"><name>android.hardware.security.keymint</name><version>3</version><fqname>IRemotelyProvisionedComponent/default</fqname></hal>
 <hal format="aidl"><name>android.hardware.security.secureclock</name><version>1</version><fqname>ISecureClock/default</fqname></hal>
 <hal format="aidl"><name>android.hardware.security.sharedsecret</name><version>1</version><fqname>ISharedSecret/default</fqname><fqname>ISharedSecret/gatekeeper</fqname></hal>
 <hal format="aidl"><name>android.hardware.gatekeeper</name><version>1</version><fqname>IGatekeeper/default</fqname></hal>
-</manifest>\n''')
-fs=build/'compat.ext4'
-with fs.open('wb') as f: f.truncate(64*1024*1024)
-subprocess.run([str(local/'usr/sbin/mke2fs'),'-q','-F','-t','ext4','-b','4096','-L','GBRUNCH','-d',str(stage),str(fs)],env=env,check=True)
-# Preserve dedicated executable types; all other owned files are vendor_file.
-cmd=[]
-for path in [stage,*sorted(stage.rglob('*'))]:
-    rel='/'+str(path.relative_to(stage)) if path!=stage else '/'
-    label='vendor_file'
-    if path.name in ['fstab.android-desktop','security-manifest.xml','weaver-manifest.xml']: label='vendor_configs_file'
-    if path.name=='framework-manifest.xml': label='system_file'
-    if '/firmware' in rel: label='vendor_firmware_file'
-    if path.name=='gbrunch-logger.sh': label='shell_data_file'
-    if path.name=='android.hardware.security.keymint-service.nonsecure': label='hal_keymint_default_exec'
-    if path.name=='android.hardware.gatekeeper-service.nonsecure': label='hal_gatekeeper_default_exec'
-    if path.name=='android.hardware.boot-service.default': label='hal_bootctl_default_exec'
-    cmd.append(f'ea_set {rel} security.selinux u:object_r:{label}:s0')
-    cmd.append(f'set_inode_field {rel} uid 0');cmd.append(f'set_inode_field {rel} gid 0')
-    cmd.append(f'set_inode_field {rel} mode {"040755" if path.is_dir() else "0100755" if "/bin/" in rel else "0100644"}')
-commands=build/'fs-metadata.commands'; commands.write_text('\n'.join(cmd)+'\n')
-subprocess.run([str(local/'usr/sbin/debugfs'),'-w','-f',str(commands),str(fs)],env=env,check=True,stdout=subprocess.DEVNULL)
-# Extend GPT metadata in the QCOW2 view; retain every original partition GUID/extent.
-with base.open('rb') as f:
-    original_partitions=gpt(f)
-    f.seek(0)
-    mbr=bytearray(f.read(512)); h=bytearray(f.read(512))
-    table_lba,count,entry_size=struct.unpack_from('<QII',h,72)
-    f.seek(table_lba*512); table=bytearray(f.read(count*entry_size))
-slot=next(i for i in range(count) if not any(table[i*entry_size:i*entry_size+16]))
-start=(base.stat().st_size+1048575)//1048576*2048
-end=start+fs.stat().st_size//512-1
-table_sectors=(len(table)+511)//512
-last=end+table_sectors+1
-entry=bytearray(entry_size)
-entry[:16]=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
-entry[16:32]=uuid.UUID('4ab7c001-7400-4bab-b412-43cbd52b9fb1').bytes_le
-struct.pack_into('<QQQ',entry,32,start,end,0); entry[56:70]='GBRUNCH'.encode('utf-16le')
-table[slot*entry_size:(slot+1)*entry_size]=entry
-struct.pack_into('<Q',h,32,last);struct.pack_into('<Q',h,48,end)
-struct.pack_into('<I',h,88,zlib.crc32(table));struct.pack_into('<I',h,16,0)
-struct.pack_into('<I',h,16,zlib.crc32(h[:struct.unpack_from('<I',h,12)[0]]))
-bh=bytearray(h);struct.pack_into('<QQ',bh,24,last,1);struct.pack_into('<Q',bh,72,last-table_sectors)
-struct.pack_into('<I',bh,16,0);struct.pack_into('<I',bh,16,zlib.crc32(bh[:struct.unpack_from('<I',bh,12)[0]]))
-struct.pack_into('<I',mbr,458,min(last,0xffffffff))
-view=build/'recovery-view.qcow2'
-if view.exists(): view.unlink()
-subprocess.run([str(q/'qemu-img'),'create','-f','qcow2','-F','raw','-b',str(base),str(view),str((last+1)*512)],check=True)
-for name,offset,data in [('mbr',0,mbr),('header',512,h),('table',table_lba*512,table),('backup-table',(last-table_sectors)*512,table),('backup-header',last*512,bh)]:
-    path=build/(name+'.bin');path.write_bytes(data)
-    subprocess.run([str(q/'qemu-io'),'-f','qcow2','-c',f'write -s {path} {offset} {len(data)}',str(view)],check=True,stdout=subprocess.DEVNULL)
-subprocess.run([str(q/'qemu-io'),'-f','qcow2','-c',f'write -s {fs} {start*512} {fs.stat().st_size}',str(view)],check=True,stdout=subprocess.DEVNULL)
-manifest={'status':'VM-only experimental compatibility partition; not HP-ready','base':'unchanged read-only official recovery','compat_partition_start':start*512,'compat_partition_bytes':fs.stat().st_size,'compat_sha256':hashlib.sha256(fs.read_bytes()).hexdigest(),'disk_view':str(view),'imports':records,'data_encryption':'disabled only for this diagnostic probe','software_security':'processes selected; full VINTF/policy/credential integration remains unproven', 'original_partition_count':len(original_partitions)}
-(build/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
-print(json.dumps({k:v for k,v in manifest.items() if k!='imports'},indent=2))
+</manifest>\n'''
+    (stage / "security-manifest.xml").write_text(security_manifest)
+
+
+def create_compat_filesystem(stage, build_dir, local_tools, environment):
+    """Populate the 64MiB ext4 image and apply the required SELinux/inode labels."""
+    filesystem = build_dir / "compat.ext4"
+    with filesystem.open("wb") as image:
+        image.truncate(64 * MiB)
+
+    run(
+        local_tools / "usr/sbin/mke2fs",
+        "-q",
+        "-F",
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-L",
+        "GBRUNCH",
+        "-d",
+        stage,
+        filesystem,
+        env=environment,
+    )
+
+    metadata_commands = []
+    for path in (stage, *sorted(stage.rglob("*"))):
+        relative_path = (
+            "/" + str(path.relative_to(stage))
+            if path != stage
+            else "/"
+        )
+        label = "vendor_file"
+        if path.name in (
+            "fstab.android-desktop",
+            "security-manifest.xml",
+            "weaver-manifest.xml",
+        ):
+            label = "vendor_configs_file"
+        if path.name == "framework-manifest.xml":
+            label = "system_file"
+        if "/firmware" in relative_path:
+            label = "vendor_firmware_file"
+        if path.name == "gbrunch-logger.sh":
+            label = "shell_data_file"
+        if path.name == "android.hardware.security.keymint-service.nonsecure":
+            label = "hal_keymint_default_exec"
+        if path.name == "android.hardware.gatekeeper-service.nonsecure":
+            label = "hal_gatekeeper_default_exec"
+        if path.name == "android.hardware.boot-service.default":
+            label = "hal_bootctl_default_exec"
+
+        metadata_commands.append(
+            f"ea_set {relative_path} security.selinux u:object_r:{label}:s0"
+        )
+        metadata_commands.append(
+            f"set_inode_field {relative_path} uid 0"
+        )
+        metadata_commands.append(
+            f"set_inode_field {relative_path} gid 0"
+        )
+        mode = (
+            "040755"
+            if path.is_dir()
+            else "0100755"
+            if "/bin/" in relative_path
+            else "0100644"
+        )
+        metadata_commands.append(
+            f"set_inode_field {relative_path} mode {mode}"
+        )
+
+    command_file = build_dir / "fs-metadata.commands"
+    command_file.write_text("\n".join(metadata_commands) + "\n")
+    run(
+        local_tools / "usr/sbin/debugfs",
+        "-w",
+        "-f",
+        command_file,
+        filesystem,
+        env=environment,
+        stdout=subprocess.DEVNULL,
+    )
+    return filesystem
+
+
+def create_gpt_extension(base_image, filesystem):
+    """Append GBRUNCH using the shared GPT parser, slot allocator and writer."""
+    layout = read_layout(base_image)
+    table_lba, entry_count, entry_size = struct.unpack_from(
+        "<QII",
+        layout["header"],
+        72,
+    )
+    table_sectors = (len(layout["table"]) + 511) // 512
+
+    start_lba = (
+        (base_image.stat().st_size + MiB - 1) // MiB
+    ) * (MiB // 512)
+    filesystem_bytes = filesystem.stat().st_size
+    require(
+        filesystem_bytes > 0 and filesystem_bytes % 512 == 0,
+        "Compatibility filesystem must be non-empty and sector-aligned",
+    )
+    end_lba = start_lba + filesystem_bytes // 512 - 1
+    last_lba = end_lba + table_sectors + 1
+    disk_bytes = (last_lba + 1) * 512
+
+    slot = next_free_gpt_index(
+        layout["table"],
+        entry_count,
+        entry_size,
+    )
+    new_partition = {
+        "index": slot,
+        "name": "GBRUNCH",
+        "type_guid": COMPAT_TYPE_GUID,
+        "guid": COMPAT_PARTITION_GUID,
+        "offset": start_lba * 512,
+        "bytes": filesystem_bytes,
+        "attributes": 0,
+    }
+    table, primary_header, backup_header = gpt_payload(
+        layout,
+        [new_partition],
+        disk_bytes=disk_bytes,
+    )
+
+    protective_mbr = bytearray(layout["mbr"])
+    require(
+        protective_mbr[510:512] == b"\x55\xaa"
+        and protective_mbr[450] == 0xEE,
+        "Invalid protective MBR before GPT expansion",
+    )
+    struct.pack_into(
+        "<I",
+        protective_mbr,
+        458,
+        min(last_lba, 0xFFFFFFFF),
+    )
+
+    return {
+        "layout": layout,
+        "table_lba": table_lba,
+        "table_sectors": table_sectors,
+        "last_lba": last_lba,
+        "disk_bytes": disk_bytes,
+        "mbr": protective_mbr,
+        "table": table,
+        "primary_header": primary_header,
+        "backup_header": backup_header,
+        "partition": new_partition,
+    }
+
+
+def create_qcow2_recovery_view(build_dir, qemu_tools, base_image, filesystem, update):
+    """Create a copy-on-write recovery view with only the new compatibility partition."""
+    view = build_dir / "recovery-view.qcow2"
+    if view.exists():
+        view.unlink()
+
+    run(
+        qemu_tools / "qemu-img",
+        "create",
+        "-f",
+        "qcow2",
+        "-F",
+        "raw",
+        "-b",
+        base_image,
+        view,
+        str(update["disk_bytes"]),
+    )
+
+    patches = (
+        ("mbr", 0, update["mbr"]),
+        ("header", 512, update["primary_header"]),
+        ("table", update["table_lba"] * 512, update["table"]),
+        (
+            "backup-table",
+            (update["last_lba"] - update["table_sectors"]) * 512,
+            update["table"],
+        ),
+        (
+            "backup-header",
+            update["last_lba"] * 512,
+            update["backup_header"],
+        ),
+    )
+    qemu_io = qemu_tools / "qemu-io"
+    for name, offset, data in patches:
+        patch_path = build_dir / (name + ".bin")
+        patch_path.write_bytes(data)
+        run(
+            qemu_io,
+            "-f",
+            "qcow2",
+            "-c",
+            f"write -s {patch_path} {offset} {len(data)}",
+            view,
+            stdout=subprocess.DEVNULL,
+        )
+
+    run(
+        qemu_io,
+        "-f",
+        "qcow2",
+        "-c",
+        (
+            f"write -s {filesystem} "
+            f"{update['partition']['offset']} {filesystem.stat().st_size}"
+        ),
+        view,
+        stdout=subprocess.DEVNULL,
+    )
+    return view
+
+
+def write_manifest(build_dir, filesystem, view, imports, layout, partition):
+    manifest = {
+        "status": (
+            "VM-only experimental compatibility partition; not HP-ready"
+        ),
+        "base": "unchanged read-only official recovery",
+        "compat_partition_start": partition["offset"],
+        "compat_partition_bytes": filesystem.stat().st_size,
+        "compat_sha256": hashlib.sha256(filesystem.read_bytes()).hexdigest(),
+        "disk_view": str(view),
+        "imports": imports,
+        "data_encryption": "disabled only for this diagnostic probe",
+        "software_security": (
+            "processes selected; full VINTF/policy/credential integration "
+            "remains unproven"
+        ),
+        "original_partition_count": len(layout["parts"]),
+    }
+    (build_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n"
+    )
+    print(
+        json.dumps(
+            {key: value for key, value in manifest.items() if key != "imports"},
+            indent=2,
+        )
+    )
+
+
+def main():
+    build_dir = resolve_build_directory()
+    build_dir.mkdir(parents=True, exist_ok=True)
+    stage = build_dir / "files"
+    stage.mkdir(exist_ok=True)
+    (stage / "logs").mkdir(exist_ok=True)
+
+    local_tools = ROOT / "tools/local"
+    qemu_tools = ROOT / "build/qemu11"
+    base_image = ROOT / "downloads/ruby-recovery.raw"
+    radio_firmware = ROOT / "downloads/hp-radio-firmware"
+    environment = build_environment(local_tools)
+
+    donor_images = (
+        (
+            ROOT
+            / "extracted/cuttlefish-x86/com.android.hardware.keymint.rust_nonsecure/payload",
+            "keymint",
+        ),
+        (
+            ROOT
+            / "extracted/cuttlefish-x86/com.android.hardware.gatekeeper.nonsecure/payload",
+            "gatekeeper",
+        ),
+        (
+            ROOT
+            / "extracted/cuttlefish-x86/com.android.hardware.boot/payload",
+            "boot",
+        ),
+    )
+
+    firmware_names = (
+        "iwlwifi-ma-b0-gf-a0-89.ucode",
+        "intel/ibt-0180-0041.sfi",
+        "intel/ibt-0180-0041.ddc",
+    )
+    for name in firmware_names:
+        destination = stage / "firmware" / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(radio_firmware / name, destination)
+
+    copy_donor_binaries(stage, donor_images)
+    imports, import_records = collect_init_imports(ROOT)
+    patch_level = read_security_patch_level(ROOT)
+    write_compat_init(stage, ROOT, imports, patch_level)
+    prepare_fstab_and_manifests(stage, ROOT)
+
+    filesystem = create_compat_filesystem(
+        stage,
+        build_dir,
+        local_tools,
+        environment,
+    )
+    extension = create_gpt_extension(base_image, filesystem)
+    view = create_qcow2_recovery_view(
+        build_dir,
+        qemu_tools,
+        base_image,
+        filesystem,
+        extension,
+    )
+    write_manifest(
+        build_dir,
+        filesystem,
+        view,
+        import_records,
+        extension["layout"],
+        extension["partition"],
+    )
+
+
+if __name__ == "__main__":
+    main()

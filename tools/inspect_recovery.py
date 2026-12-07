@@ -1,146 +1,521 @@
 #!/usr/bin/env python3
 """Read-only GPT, Android boot v3/v4 and liblp inspector; no mounts/root needed."""
-import argparse, gzip, hashlib, json, pathlib, struct, subprocess, zlib
+import argparse
+import gzip
+import hashlib
+import json
+import pathlib
+import struct
+import subprocess
 
-def u32(b,o): return struct.unpack_from('<I',b,o)[0]
-def align(n,p): return (n+p-1)//p*p
-def digest(b): return hashlib.sha256(b).hexdigest()
-def writejson(p,d): p.write_text(json.dumps(d,indent=2)+'\n')
+from disk_layout import gpt, read_exact, require, u32
 
-def gpt(f):
-    f.seek(512); h=f.read(512); assert h[:8]==b'EFI PART'
-    hc=bytearray(h[:u32(h,12)]); hc[16:20]=bytes(4)
-    assert zlib.crc32(hc)==u32(h,16)
-    lba,count,size=struct.unpack_from('<QII',h,72)
-    f.seek(lba*512); es=f.read(count*size); assert zlib.crc32(es)==u32(h,88)
-    backup_lba=struct.unpack_from('<Q',h,32)[0]
-    f.seek(backup_lba*512); bh=f.read(512);assert bh[:8]==b'EFI PART'
-    bc=bytearray(bh[:u32(bh,12)]);bc[16:20]=bytes(4);assert zlib.crc32(bc)==u32(bh,16)
-    bl,nb,sb=struct.unpack_from('<QII',bh,72);assert (nb,sb)==(count,size)
-    f.seek(bl*512);be=f.read(nb*sb);assert zlib.crc32(be)==u32(bh,88) and be==es
-    parts=[]
-    for i in range(count):
-        e=es[i*size:(i+1)*size]
-        if not any(e[:16]): continue
-        s,t,attrs=struct.unpack_from('<QQQ',e,32)
-        import uuid
-        parts.append(dict(index=i+1,name=e[56:128].decode('utf-16le').rstrip('\0'),
-            offset=s*512,bytes=(t-s+1)*512,first_lba=s,last_lba=t,attributes=attrs,
-            type_guid=str(uuid.UUID(bytes_le=e[:16])),guid=str(uuid.UUID(bytes_le=e[16:32]))))
-    return parts
 
-def liblp(f,base):
-    f.seek(base+4096);g=f.read(4096);assert u32(g,0)==0x616c4467
-    gg=bytearray(g[:u32(g,4)]);gg[8:40]=bytes(32);assert digest(gg)==g[8:40].hex()
-    sz,count,bs=struct.unpack_from('<III',g,40); slots=[]
-    for slot in range(count*2):
-        f.seek(base+12288+slot*sz); m=f.read(sz)
-        if u32(m,0)!=0x414c5030: slots.append({'slot':slot,'empty':True});continue
-        hs=u32(m,8); h=bytearray(m[:hs]);h[12:44]=bytes(32)
-        assert digest(h)==m[12:44].hex();assert digest(m[hs:hs+u32(m,44)])==m[48:80].hex()
-        po,pc,ps=struct.unpack_from('<III',m,80);eo,ec,es=struct.unpack_from('<III',m,92)
-        go,gc,gs=struct.unpack_from('<III',m,104);bo,bc,bss=struct.unpack_from('<III',m,116)
-        groups=[];devices=[];parts=[]
-        for i in range(gc):
-            x=m[hs+go+i*gs:hs+go+(i+1)*gs]
-            groups.append(dict(name=x[:36].split(b'\0')[0].decode(),flags=u32(x,36),max_bytes=struct.unpack_from('<Q',x,40)[0]))
-        for i in range(bc):
-            x=m[hs+bo+i*bss:hs+bo+(i+1)*bss]
-            devices.append(dict(first_logical_sector=struct.unpack_from('<Q',x,0)[0],alignment=u32(x,8),
-              alignment_offset=u32(x,12),bytes=struct.unpack_from('<Q',x,16)[0],name=x[24:60].split(b'\0')[0].decode(),flags=u32(x,60)))
-        for i in range(pc):
-            x=m[hs+po+i*ps:hs+po+(i+1)*ps]; first,num,group=struct.unpack_from('<III',x,40);ext=[]
-            for j in range(first,first+num):
-                n,k,t,s=struct.unpack_from('<QIQI',m,hs+eo+j*es)
-                ext.append(dict(bytes=n*512,target_type=k,target_sector=t,source=s,absolute_offset=base+t*512 if k==0 else None))
-            parts.append(dict(name=x[:36].split(b'\0')[0].decode(),attributes=u32(x,36),group=group,bytes=sum(e['bytes'] for e in ext),extents=ext))
-        slots.append(dict(slot=slot,version=list(struct.unpack_from('<HH',m,4)),header_bytes=hs,flags=u32(m,128) if hs>=132 else None,partitions=parts,groups=groups,block_devices=devices))
-    return dict(metadata_max_size=sz,metadata_slot_count=count,logical_block_size=bs,slots=slots)
+def align(value, boundary):
+    require(boundary > 0, "Alignment must be positive")
+    return (value + boundary - 1) // boundary * boundary
 
-def decompress(b):
-    if b.startswith(b'\x1f\x8b'):return gzip.decompress(b)
-    if b[:4] in (bytes.fromhex('02214c18'),bytes.fromhex('04224d18')):return subprocess.check_output(['lz4','-d','-c'],input=b)
-    if b.startswith(b'070701'):return b
-    raise ValueError('Unknown ramdisk compression '+b[:16].hex())
 
-def extract_cpio(b,out):
-    """Extract only regular files; inventory records symlinks/ownership without privileged writes."""
-    out.mkdir(exist_ok=True); pos=0; rows=[]
-    while pos+110<=len(b):
-        if b[pos:pos+6] not in (b'070701',b'070702'):break
-        vals=[int(b[pos+6+i*8:pos+14+i*8],16) for i in range(13)]
-        mode,uid,gid,mtime,size,nlen=vals[1],vals[2],vals[3],vals[5],vals[6],vals[11]
-        name=b[pos+110:pos+110+nlen-1].decode(); start=align(pos+110+nlen,4);data=b[start:start+size];pos=align(start+size,4)
-        if name=='TRAILER!!!':continue
-        p=pathlib.PurePosixPath(name);assert not p.is_absolute() and '..' not in p.parts
-        row=dict(name=name,mode=oct(mode),uid=uid,gid=gid,mtime=mtime,bytes=size)
-        if mode&0o170000==0o100000:
-            dest=out/p;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data);row['sha256']=digest(data)
-        elif mode&0o170000==0o120000:row['symlink']=data.decode(errors='replace')
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def writejson(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def _check_table_range(offset, count, entry_size, available, name, minimum_size):
+    require(offset <= available, f"{name} table starts outside liblp metadata")
+    if count:
+        require(entry_size >= minimum_size, f"Invalid {name} entry size")
+        require(count * entry_size <= available - offset, f"{name} table exceeds liblp metadata")
+
+
+def liblp(stream, base):
+    """Parse Android liblp metadata while validating table bounds and checksums."""
+    stream.seek(base + 4096)
+    geometry = read_exact(stream, 4096, "liblp geometry")
+    require(u32(geometry, 0) == 0x616c4467, "Invalid liblp geometry magic")
+
+    geometry_size = u32(geometry, 4)
+    require(48 <= geometry_size <= len(geometry), "Invalid liblp geometry header size")
+    geometry_for_crc = bytearray(geometry[:geometry_size])
+    geometry_crc = geometry[8:40]
+    geometry_for_crc[8:40] = bytes(32)
+    require(digest(geometry_for_crc) == geometry_crc.hex(), "liblp geometry checksum mismatch")
+
+    slot_size, slot_count, logical_block_size = struct.unpack_from("<III", geometry, 40)
+    require(slot_size > 0 and slot_count > 0, "Invalid liblp metadata slot geometry")
+
+    slots = []
+    for slot_index in range(slot_count * 2):
+        stream.seek(base + 12288 + slot_index * slot_size)
+        metadata = read_exact(stream, slot_size, f"liblp metadata slot {slot_index}")
+
+        if u32(metadata, 0) != 0x414c5030:
+            slots.append({"slot": slot_index, "empty": True})
+            continue
+
+        header_size = u32(metadata, 8)
+        require(128 <= header_size <= slot_size, "Invalid liblp metadata header size")
+        table_bytes = u32(metadata, 44)
+        require(header_size + table_bytes <= slot_size, "liblp tables exceed metadata slot")
+
+        header_for_crc = bytearray(metadata[:header_size])
+        header_crc = metadata[12:44]
+        header_for_crc[12:44] = bytes(32)
+        require(digest(header_for_crc) == header_crc.hex(), "liblp metadata header checksum mismatch")
+        tables = metadata[header_size : header_size + table_bytes]
+        require(digest(tables) == metadata[48:80].hex(), "liblp metadata tables checksum mismatch")
+
+        partition_offset, partition_count, partition_size = struct.unpack_from("<III", metadata, 80)
+        extent_offset, extent_count, extent_size = struct.unpack_from("<III", metadata, 92)
+        group_offset, group_count, group_size = struct.unpack_from("<III", metadata, 104)
+        device_offset, device_count, device_size = struct.unpack_from("<III", metadata, 116)
+
+        _check_table_range(partition_offset, partition_count, partition_size, table_bytes, "partition", 52)
+        _check_table_range(extent_offset, extent_count, extent_size, table_bytes, "extent", 24)
+        _check_table_range(group_offset, group_count, group_size, table_bytes, "group", 48)
+        _check_table_range(device_offset, device_count, device_size, table_bytes, "block-device", 64)
+
+        groups = []
+        for index in range(group_count):
+            start = header_size + group_offset + index * group_size
+            row = metadata[start : start + group_size]
+            groups.append(
+                dict(
+                    name=row[:36].split(b"\0")[0].decode(),
+                    flags=u32(row, 36),
+                    max_bytes=struct.unpack_from("<Q", row, 40)[0],
+                )
+            )
+
+        devices = []
+        for index in range(device_count):
+            start = header_size + device_offset + index * device_size
+            row = metadata[start : start + device_size]
+            devices.append(
+                dict(
+                    first_logical_sector=struct.unpack_from("<Q", row, 0)[0],
+                    alignment=u32(row, 8),
+                    alignment_offset=u32(row, 12),
+                    bytes=struct.unpack_from("<Q", row, 16)[0],
+                    name=row[24:60].split(b"\0")[0].decode(),
+                    flags=u32(row, 60),
+                )
+            )
+
+        partitions = []
+        for index in range(partition_count):
+            start = header_size + partition_offset + index * partition_size
+            row = metadata[start : start + partition_size]
+            first_extent, num_extents, group = struct.unpack_from("<III", row, 40)
+            require(first_extent + num_extents <= extent_count, "Partition references missing liblp extents")
+            require(group < group_count or group_count == 0, "Partition references missing liblp group")
+
+            extents = []
+            for extent_index in range(first_extent, first_extent + num_extents):
+                extent_start = header_size + extent_offset + extent_index * extent_size
+                extent = metadata[extent_start : extent_start + extent_size]
+                num_sectors, target_type, target_sector, source = struct.unpack_from("<QIQI", extent, 0)
+                extents.append(
+                    dict(
+                        bytes=num_sectors * 512,
+                        target_type=target_type,
+                        target_sector=target_sector,
+                        source=source,
+                        absolute_offset=base + target_sector * 512 if target_type == 0 else None,
+                    )
+                )
+
+            partitions.append(
+                dict(
+                    name=row[:36].split(b"\0")[0].decode(),
+                    attributes=u32(row, 36),
+                    group=group,
+                    bytes=sum(extent["bytes"] for extent in extents),
+                    extents=extents,
+                )
+            )
+
+        slots.append(
+            dict(
+                slot=slot_index,
+                version=list(struct.unpack_from("<HH", metadata, 4)),
+                header_bytes=header_size,
+                flags=u32(metadata, 128) if header_size >= 132 else None,
+                partitions=partitions,
+                groups=groups,
+                block_devices=devices,
+            )
+        )
+
+    return dict(
+        metadata_max_size=slot_size,
+        metadata_slot_count=slot_count,
+        logical_block_size=logical_block_size,
+        slots=slots,
+    )
+
+
+def decompress(data):
+    if data.startswith(b"\x1f\x8b"):
+        return gzip.decompress(data)
+    if data[:4] in (bytes.fromhex("02214c18"), bytes.fromhex("04224d18")):
+        return subprocess.check_output(["lz4", "-d", "-c"], input=data)
+    if data.startswith(b"070701"):
+        return data
+    raise ValueError("Unknown ramdisk compression " + data[:16].hex())
+
+
+def extract_cpio(data, output):
+    """Extract regular files only; record symlinks and ownership without privileged writes."""
+    output.mkdir(exist_ok=True)
+    position = 0
+    rows = []
+
+    while position + 110 <= len(data):
+        magic = data[position : position + 6]
+        if magic not in (b"070701", b"070702"):
+            break
+
+        values = [
+            int(data[position + 6 + index * 8 : position + 14 + index * 8], 16)
+            for index in range(13)
+        ]
+        mode, uid, gid, mtime, size, name_size = (
+            values[1],
+            values[2],
+            values[3],
+            values[5],
+            values[6],
+            values[11],
+        )
+        require(name_size > 0, "Invalid CPIO filename length")
+        name_end = position + 110 + name_size
+        require(name_end <= len(data), "Truncated CPIO filename")
+        name_data = data[position + 110 : name_end]
+        require(name_data.endswith(b"\0"), "CPIO filename is not NUL-terminated")
+        name = name_data[:-1].decode()
+        data_start = align(name_end, 4)
+        data_end = data_start + size
+        require(data_end <= len(data), f"Truncated CPIO payload for {name!r}")
+        file_data = data[data_start:data_end]
+        position = align(data_end, 4)
+
+        if name == "TRAILER!!!":
+            break
+
+        relative_path = pathlib.PurePosixPath(name)
+        require(
+            not relative_path.is_absolute() and ".." not in relative_path.parts,
+            f"Unsafe CPIO path: {name!r}",
+        )
+
+        row = dict(name=name, mode=oct(mode), uid=uid, gid=gid, mtime=mtime, bytes=size)
+        file_type = mode & 0o170000
+        if file_type == 0o100000:
+            destination_parent = output
+            for component in relative_path.parts[:-1]:
+                destination_parent = destination_parent / component
+                require(not destination_parent.is_symlink(), f"Refusing symlinked CPIO directory: {destination_parent}")
+                destination_parent.mkdir(exist_ok=True)
+            destination = destination_parent / relative_path.name
+            require(not destination.is_symlink(), f"Refusing to overwrite symlink: {destination}")
+            require(
+                destination.parent.resolve().is_relative_to(output.resolve()),
+                f"CPIO destination escapes output directory: {destination}",
+            )
+            destination.write_bytes(file_data)
+            row["sha256"] = digest(file_data)
+        elif file_type == 0o120000:
+            row["symlink"] = file_data.decode(errors="replace")
         rows.append(row)
-    writejson(out/'cpio-inventory.json',rows)
 
-def boot(b,name,out):
-    d=out/name;d.mkdir(exist_ok=True);info={'bytes':len(b),'sha256':digest(b)}
-    def save(n,x): (d/n).write_bytes(x); return {'file':n,'bytes':len(x),'sha256':digest(x)}
-    if b[:8]==b'ANDROID!':
-        v=u32(b,40);assert v in (3,4)
-        ks,rs=struct.unpack_from('<II',b,8);hs=u32(b,20)
-        info.update(header_version=v,header_bytes=hs,kernel_bytes=ks,ramdisk_bytes=rs,os_version_raw=u32(b,16),cmdline=b[44:1580].split(b'\0')[0].decode(),signature_bytes=u32(b,1580) if v==4 else 0)
-        if ks:info['kernel']=save('kernel',b[4096:4096+ks])
-        r=b[4096+align(ks,4096):4096+align(ks,4096)+rs]
-        if rs:save('ramdisk',r);raw=decompress(r);save('ramdisk.cpio',raw);extract_cpio(raw,d/'ramdisk-files')
-    elif b[:8]==b'VNDRBOOT':
-        v,page=struct.unpack_from('<II',b,8);vs,hs,dtbs=u32(b,24),u32(b,2096),u32(b,2100)
-        info.update(header_version=v,page_size=page,header_bytes=hs,ramdisk_bytes=vs,dtb_bytes=dtbs,cmdline=b[28:2076].split(b'\0')[0].decode(),board_name=b[2080:2096].split(b'\0')[0].decode())
-        start=align(hs,page);dtbstart=start+align(vs,page)
-        if dtbs:save('dtb',b[dtbstart:dtbstart+dtbs])
-        ts,count,es,bs=struct.unpack_from('<IIII',b,2112);table=dtbstart+align(dtbs,page)
-        info.update(table_bytes=ts,fragment_count=count,entry_bytes=es,bootconfig_bytes=bs,fragments=[])
-        for i in range(count):
-            e=b[table+i*es:table+(i+1)*es];size,off,kind=struct.unpack_from('<III',e)
-            n=e[12:44].split(b'\0')[0].decode() or 'platform'; assert n.replace('_','').replace('-','').isalnum()
-            r=b[start+off:start+off+size];bn=f'fragment-{i}-{n}'
-            info['fragments'].append(dict(index=i,name=n,type=kind,offset=off,bytes=size,board_id=list(struct.unpack_from('<16I',e,44))))
-            save(bn,r);raw=decompress(r);save(bn+'.cpio',raw);extract_cpio(raw,d/(bn+'-files'))
-        save('bootconfig',b[table+align(ts,page):table+align(ts,page)+bs])
-    else:info['magic']=b[:16].hex()
-    writejson(d/'header.json',info);return info
+    writejson(output / "cpio-inventory.json", rows)
 
-def copy_range(f,start,n,dst):
-    h=hashlib.sha256()
-    with dst.open('wb') as o:
-        f.seek(start)
-        while n:
-            b=f.read(min(n,8<<20));assert b;h.update(b)
-            if not b.strip(b'\0'):o.seek(len(b),1)
-            else:o.write(b)
-            n-=len(b)
-        o.truncate()
-    return h.hexdigest()
+
+def _save_boot_component(destination, filename, payload):
+    """Write one extracted boot component and return its integrity metadata."""
+    path = destination / filename
+    path.write_bytes(payload)
+    return {
+        "file": filename,
+        "bytes": len(payload),
+        "sha256": digest(payload),
+    }
+
+
+def _inspect_android_boot(data, info, destination):
+    """Extract kernel and ramdisk from Android boot header versions 3 and 4."""
+    require(len(data) >= 1580, "Truncated Android boot image header")
+    version = u32(data, 40)
+    require(
+        version in (3, 4),
+        f"Unsupported Android boot header version: {version}",
+    )
+    if version == 4:
+        require(
+            len(data) >= 1584,
+            "Truncated Android boot v4 signature-size field",
+        )
+
+    kernel_size, ramdisk_size = struct.unpack_from("<II", data, 8)
+    header_size = u32(data, 20)
+    kernel_start = 4096
+    ramdisk_start = kernel_start + align(kernel_size, 4096)
+    require(
+        kernel_start + kernel_size <= len(data),
+        "Android kernel exceeds boot image",
+    )
+    require(
+        ramdisk_start + ramdisk_size <= len(data),
+        "Android ramdisk exceeds boot image",
+    )
+
+    info.update(
+        header_version=version,
+        header_bytes=header_size,
+        kernel_bytes=kernel_size,
+        ramdisk_bytes=ramdisk_size,
+        os_version_raw=u32(data, 16),
+        cmdline=data[44:1580].split(b"\0")[0].decode(),
+        signature_bytes=u32(data, 1580) if version == 4 else 0,
+    )
+    if kernel_size:
+        info["kernel"] = _save_boot_component(
+            destination,
+            "kernel",
+            data[kernel_start : kernel_start + kernel_size],
+        )
+
+    if ramdisk_size:
+        ramdisk = data[ramdisk_start : ramdisk_start + ramdisk_size]
+        _save_boot_component(destination, "ramdisk", ramdisk)
+        unpacked = decompress(ramdisk)
+        _save_boot_component(destination, "ramdisk.cpio", unpacked)
+        extract_cpio(unpacked, destination / "ramdisk-files")
+
+
+def _inspect_vendor_boot(data, info, destination):
+    """Extract vendor ramdisk fragments and bootconfig from v3/v4 images."""
+    require(len(data) >= 2128, "Truncated vendor boot image header")
+    version, page_size = struct.unpack_from("<II", data, 8)
+    require(
+        version in (3, 4),
+        f"Unsupported vendor boot header version: {version}",
+    )
+    require(
+        page_size >= 512 and page_size & (page_size - 1) == 0,
+        "Invalid vendor boot page size",
+    )
+
+    ramdisk_size = u32(data, 24)
+    header_size = u32(data, 2096)
+    dtb_size = u32(data, 2100)
+    require(
+        2128 <= header_size <= len(data),
+        "Invalid vendor boot header size",
+    )
+
+    ramdisk_start = align(header_size, page_size)
+    dtb_start = ramdisk_start + align(ramdisk_size, page_size)
+    require(
+        ramdisk_start + ramdisk_size <= len(data),
+        "Vendor ramdisk exceeds image",
+    )
+    require(
+        dtb_start + dtb_size <= len(data),
+        "Vendor DTB exceeds image",
+    )
+    info.update(
+        header_version=version,
+        page_size=page_size,
+        header_bytes=header_size,
+        ramdisk_bytes=ramdisk_size,
+        dtb_bytes=dtb_size,
+        cmdline=data[28:2076].split(b"\0")[0].decode(),
+        board_name=data[2080:2096].split(b"\0")[0].decode(),
+    )
+
+    if dtb_size:
+        _save_boot_component(
+            destination,
+            "dtb",
+            data[dtb_start : dtb_start + dtb_size],
+        )
+
+    table_bytes, fragment_count, entry_size, bootconfig_size = (
+        struct.unpack_from("<IIII", data, 2112)
+    )
+    require(
+        entry_size >= 108 or fragment_count == 0,
+        "Invalid vendor ramdisk fragment entry size",
+    )
+    require(
+        fragment_count * entry_size <= table_bytes,
+        "Vendor ramdisk fragment table is truncated",
+    )
+    table_start = dtb_start + align(dtb_size, page_size)
+    bootconfig_start = table_start + align(table_bytes, page_size)
+    require(
+        bootconfig_start + bootconfig_size <= len(data),
+        "Vendor bootconfig exceeds image",
+    )
+    info.update(
+        table_bytes=table_bytes,
+        fragment_count=fragment_count,
+        entry_bytes=entry_size,
+        bootconfig_bytes=bootconfig_size,
+        fragments=[],
+    )
+
+    for index in range(fragment_count):
+        entry_start = table_start + index * entry_size
+        entry = data[entry_start : entry_start + entry_size]
+        require(
+            len(entry) == entry_size,
+            "Vendor ramdisk fragment entry is truncated",
+        )
+        fragment_size, fragment_offset, fragment_type = struct.unpack_from(
+            "<III",
+            entry,
+        )
+        fragment_name = entry[12:44].split(b"\0")[0].decode() or "platform"
+        require(
+            all(char.isalnum() or char in "_-" for char in fragment_name),
+            f"Unsafe vendor ramdisk fragment name: {fragment_name!r}",
+        )
+        require(
+            fragment_offset + fragment_size <= ramdisk_size,
+            f"Vendor ramdisk fragment {fragment_name!r} exceeds ramdisk",
+        )
+
+        fragment_start = ramdisk_start + fragment_offset
+        fragment = data[fragment_start : fragment_start + fragment_size]
+        output_name = f"fragment-{index}-{fragment_name}"
+        info["fragments"].append(
+            dict(
+                index=index,
+                name=fragment_name,
+                type=fragment_type,
+                offset=fragment_offset,
+                bytes=fragment_size,
+                board_id=list(struct.unpack_from("<16I", entry, 44)),
+            )
+        )
+        _save_boot_component(destination, output_name, fragment)
+        unpacked = decompress(fragment)
+        _save_boot_component(destination, output_name + ".cpio", unpacked)
+        extract_cpio(unpacked, destination / (output_name + "-files"))
+
+    _save_boot_component(
+        destination,
+        "bootconfig",
+        data[bootconfig_start : bootconfig_start + bootconfig_size],
+    )
+
+
+def boot(data, name, output):
+    """Inspect an Android boot or vendor-boot image and extract its components."""
+    require(
+        bool(name)
+        and name not in (".", "..")
+        and all(char.isalnum() or char in "_-." for char in name),
+        f"Unsafe boot image output name: {name!r}",
+    )
+    destination = output / name
+    destination.mkdir(exist_ok=True)
+    info = {"bytes": len(data), "sha256": digest(data)}
+
+    if data[:8] == b"ANDROID!":
+        _inspect_android_boot(data, info, destination)
+    elif data[:8] == b"VNDRBOOT":
+        _inspect_vendor_boot(data, info, destination)
+    else:
+        info["magic"] = data[:16].hex()
+
+    writejson(destination / "header.json", info)
+    return info
+
+
+def copy_range(stream, start, length, destination):
+    hasher = hashlib.sha256()
+    with destination.open("wb") as output:
+        stream.seek(start)
+        remaining = length
+        while remaining:
+            block_size = min(remaining, 8 << 20)
+            block = stream.read(block_size)
+            require(len(block) == block_size, "Short read while extracting image range")
+            hasher.update(block)
+            if not block.strip(b"\0"):
+                output.seek(len(block), 1)
+            else:
+                output.write(block)
+            remaining -= len(block)
+        output.truncate()
+    return hasher.hexdigest()
+
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('image',type=pathlib.Path);p.add_argument('out',type=pathlib.Path);p.add_argument('--extract-logical',nargs='*',default=[]);p.add_argument('--include-b',action='store_true');a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
-    with a.image.open('rb') as f:
-        parts=gpt(f);writejson(a.out/'gpt.json',parts)
-        for x in parts:
-            n=x['name']
-            if n.startswith(('boot_','init_boot_','vendor_boot_','vbmeta')) or n in ('misc','bootloader_a','pvmfw_a'):
-                # A slot only for large boot images; both vbmeta copies retained.
-                if n.endswith('_b') and not n.startswith('vbmeta') and not a.include_b:continue
-                dst=a.out/(n+'.img');sha=copy_range(f,x['offset'],x['bytes'],dst)
-                if n.startswith(('boot_','init_boot_','vendor_boot_')):boot(dst.read_bytes(),n,a.out)
-        s=next(x for x in parts if x['name']=='super');lp=liblp(f,s['offset']);writejson(a.out/'super.json',lp)
-        for x in lp['slots'][0]['partitions']:
-            if x['name'] not in a.extract_logical:continue
-            d=a.out/(x['name']+'.img');h=hashlib.sha256()
-            with d.open('wb') as o:
-                for e in x['extents']:
-                    assert e['target_type']==0 and e['source']==0
-                    f.seek(e['absolute_offset']);n=e['bytes']
-                    while n:
-                        b=f.read(min(n,8<<20));assert b;o.write(b);h.update(b);n-=len(b)
-            writejson(a.out/(x['name']+'-hash.json'),dict(bytes=x['bytes'],sha256=h.hexdigest()))
-    print(json.dumps(parts,indent=2))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("image", type=pathlib.Path)
+    parser.add_argument("out", type=pathlib.Path)
+    parser.add_argument("--extract-logical", nargs="*", default=[])
+    parser.add_argument("--include-b", action="store_true")
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
 
-if __name__=='__main__':main()
+    with args.image.open("rb") as stream:
+        partitions = gpt(stream)
+        writejson(args.out / "gpt.json", partitions)
+
+        for partition in partitions:
+            name = partition["name"]
+            is_boot_image = name.startswith(("boot_", "init_boot_", "vendor_boot_"))
+            if not (is_boot_image or name.startswith("vbmeta") or name in ("misc", "bootloader_a", "pvmfw_a")):
+                continue
+            if name.endswith("_b") and not name.startswith("vbmeta") and not args.include_b:
+                continue
+
+            destination = args.out / (name + ".img")
+            copy_range(stream, partition["offset"], partition["bytes"], destination)
+            if is_boot_image:
+                boot(destination.read_bytes(), name, args.out)
+
+        super_partition = next((part for part in partitions if part["name"] == "super"), None)
+        require(super_partition is not None, "GPT image has no super partition")
+        logical = liblp(stream, super_partition["offset"])
+        writejson(args.out / "super.json", logical)
+
+        for partition in logical["slots"][0]["partitions"]:
+            if partition["name"] not in args.extract_logical:
+                continue
+            destination = args.out / (partition["name"] + ".img")
+            hasher = hashlib.sha256()
+            with destination.open("wb") as output:
+                for extent in partition["extents"]:
+                    require(
+                        extent["target_type"] == 0 and extent["source"] == 0,
+                        f"Unsupported non-linear extent in {partition['name']!r}",
+                    )
+                    stream.seek(extent["absolute_offset"])
+                    remaining = extent["bytes"]
+                    while remaining:
+                        block_size = min(remaining, 8 << 20)
+                        block = stream.read(block_size)
+                        require(len(block) == block_size, f"Short read in {partition['name']!r}")
+                        output.write(block)
+                        hasher.update(block)
+                        remaining -= len(block)
+            writejson(
+                args.out / (partition["name"] + "-hash.json"),
+                dict(bytes=partition["bytes"], sha256=hasher.hexdigest()),
+            )
+
+    print(json.dumps(partitions, indent=2))
+
+
+if __name__ == "__main__":
+    main()

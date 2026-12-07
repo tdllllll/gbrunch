@@ -1,0 +1,61 @@
+GBRUNCH V7: Intel AX211 companion firmware and regulatory database
+
+V6 logs reported PNVM_MISSING for the Intel AX211. V7 adds only three firmware
+files to the independently built GBVENDOR partition:
+  iwlwifi-ma-b0-gf-a0.pnvm
+  regulatory.db
+  regulatory.db.p7s
+
+The PNVM is pinned to linux-firmware commit
+788aadc8f73d93908cf8545b2fc770fb6580a3f2. The regulatory database is pinned to
+wireless-regdb 2026.09.03; its detached signature is verified before packaging.
+The original V6 compatibility/vendor runtime and policy are reused. This is a
+targeted firmware candidate, not confirmation that the HP radio initializes.
+
+The unified updater now uses the V7 image while reusing the V6 tested build VM.
+It verifies the selected disk, GPT, partition GUIDs, locally reconstructed vendor,
+and the V7 firmware image before writes. It backs up GBRUNCH, GBVENDOR and GBLOG,
+verifies every write, and attempts full restoration after caught write failures.
+Existing GBLOG contents are saved to before-GBLOG.bin before refreshing the log
+partition. Original Google recovery/system/kernel partitions, userdata, EFI and
+GPT layout are not intentionally changed.
+
+Have about 3 GB free on the Mac. Extract the kit in Downloads, then:
+
+  cd ~/Downloads/gbrunch-compat-v7-kit
+  diskutil list external physical
+
+Confirm the 240.1 GB GBRUNCH SSD's current disk identifier. Do not assume the
+identifier is unchanged. If it is still disk21:
+
+  sudo "$(command -v python3)" update_external_ssd_macos.py --version 7 \
+    --disk /dev/disk21 \
+    --qemu "$(command -v qemu-system-x86_64)" \
+    --mcopy "$(command -v mcopy)" --mformat "$(command -v mformat)" \
+    --work "$HOME/Downloads/gbrunch-compat-v7-update-1"
+
+Use a new work directory for each attempt. Keep the SSD connected until the
+script prints Completed update. Preserve the entire work directory and backups.
+Do not unplug during the operation or assume success after an interruption.
+
+After completion:
+
+  diskutil eject /dev/disk21
+
+Boot the same Android entry on the HP. Turn Wi-Fi on, check whether networks
+appear, and connect if available. Toggle Wi-Fi once if no networks are visible.
+Keep Ethernet available. Leave the system running for about five minutes and
+record whether Wi-Fi initializes and remains connected. Physical radio behavior
+has not been verified by QEMU.
+
+To collect GBLOG, first confirm the current disk and slice. If it is still
+disk21s33:
+
+  cd ~/Downloads
+  diskutil unmountDisk /dev/disk21
+  sudo dd if=/dev/rdisk21s33 of=./gbrunch-v7-logs.fat bs=4m
+  gzip ./gbrunch-v7-logs.fat
+
+Send gbrunch-v7-logs.fat.gz and the updater's reports ZIP. Do not upload
+vendor-local.erofs, the work FAT image, or partition backups; they contain
+locally generated recovery-derived data.

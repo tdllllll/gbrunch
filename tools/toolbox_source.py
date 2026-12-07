@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Verified local recovery QCOW2, exposed as a read-only NBD installer source."""
-import pathlib,subprocess,json,hashlib,os,stat,time,contextlib
-from dualboot_installer import require,identity,capacity,read_layout,COMPAT_HASH,EXPECTED,SOURCE_GUIDS,sha_range
-from assemble_external_lab import RAW_HASH
+import pathlib,subprocess,json,os,stat,time,contextlib
+from dualboot_installer import identity,COMPAT_HASH,EXPECTED,SOURCE_GUIDS,sha_range,sha_file
+from disk_layout import capacity,read_layout,require
+from prepare_recovery import load_lock
 
 RECORD=pathlib.Path('/run/gbrunch/local-source-verified.json')
+def expected_recovery_hash():
+    _, image = load_lock()
+    return image["sha256"]
+
 def fingerprint(path):
  p=pathlib.Path(path).resolve();s=p.stat();require(stat.S_ISREG(s.st_mode),'Source artifact must be a regular file')
  return dict(path=str(p),inode=s.st_ino,device=s.st_dev,bytes=s.st_size,mtime_ns=s.st_mtime_ns)
-def sha(path):
- h=hashlib.sha256()
- with open(path,'rb') as f:
-  for b in iter(lambda:f.read(4<<20),b''):h.update(b)
- return h.hexdigest()
 def workspace():
  rows=subprocess.check_output(['findmnt','-J','-S','LABEL=GBWORK','-o','TARGET,SOURCE,FSTYPE'],text=True)
  files=json.loads(rows)['filesystems'];require(len(files)==1,'Exactly one persistent GBWORK workspace is required')
@@ -27,23 +27,24 @@ def workspace():
 def verify_artifacts(image,expected_backing):
  image=pathlib.Path(image).resolve();base=pathlib.Path(expected_backing).resolve();manifest=image.with_name(image.name+'.manifest.json')
  before=[fingerprint(x) for x in (image,base,manifest)]
- md=json.loads(manifest.read_text());require(md['format']=='qcow2' and md['original_raw_sha256']==RAW_HASH,'Wrong recovery build manifest')
+ expected_hash=expected_recovery_hash()
+ md=json.loads(manifest.read_text());require(md['format']=='qcow2' and md['original_raw_sha256']==expected_hash,'Wrong recovery build manifest')
  chain=json.loads(subprocess.check_output(['qemu-img','info','--backing-chain','--output=json',str(image)],text=True))
  require(len(chain)==2 and chain[0]['format']=='qcow2' and chain[1]['format']=='raw','Only a local QCOW2 over the official raw recovery is supported')
  require(pathlib.Path(chain[0]['full-backing-filename']).resolve()==base and pathlib.Path(chain[1]['filename']).resolve()==base,'Unexpected backing file')
  print('Verifying official recovery and local build. No disk writes.',flush=True)
- require(sha(base)==RAW_HASH,'Official recovery hash mismatch')
- require(sha(image)==md['output_sha256'],'Local build hash mismatch')
+ require(sha_file(base)==expected_hash,'Official recovery hash mismatch')
+ require(sha_file(image)==md['output_sha256'],'Local build hash mismatch')
  subprocess.run(['qemu-img','check','-f','qcow2',str(image)],check=True)
  require(before==[fingerprint(x) for x in (image,base,manifest)],'Artifacts changed during verification')
- return dict(artifacts=before,image_sha256=md['output_sha256'],manifest_sha256=sha(manifest),virtual_bytes=chain[0]['virtual-size'])
+ return dict(artifacts=before,image_sha256=md['output_sha256'],manifest_sha256=sha_file(manifest),virtual_bytes=chain[0]['virtual-size'])
 def verify_nbd_identity(path,st):
  p=pathlib.Path(path).resolve();require(RECORD.exists(),'Unverified NBD source')
  s=RECORD.stat();require(s.st_uid==0 and stat.S_IMODE(s.st_mode)==0o600,'Unsafe source verification record')
  record=json.loads(RECORD.read_text());require(record['nbd_path']==str(p) and record['rdev']==st.st_rdev,'Wrong NBD device')
  w,parent=workspace();require(parent==record['parent_usb'],'Boot USB identity changed')
  files=record['verification']['artifacts'];require(files==[fingerprint(x['path']) for x in files],'Verified source changed')
- require(sha(files[2]['path'])==record['verification']['manifest_sha256'],'Source manifest changed')
+ require(sha_file(files[2]['path'])==record['verification']['manifest_sha256'],'Source manifest changed')
  image=pathlib.Path(files[0]['path']);require(image==w/'recovery/source.qcow2','Source must be the local workspace build')
  with p.open('rb') as f:require(__import__('struct').unpack('I',__import__('fcntl').ioctl(f,0x125e,bytes(4)))[0]==1,'NBD must remain read-only')
  require(capacity(p)==record['verification']['virtual_bytes'],'NBD size changed')

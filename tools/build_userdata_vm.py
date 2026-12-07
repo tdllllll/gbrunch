@@ -11,6 +11,7 @@ for name in ['e2fsck','resize2fs','dumpe2fs','debugfs','mke2fs']:
 base.copy(R/'tools/local/etc/mke2fs.conf','etc/mke2fs.conf')
 base.copy(R/'tools/maintain_userdata_guest.py','payload/maintain_userdata_guest.py')
 base.copy(R/'tools/inspect_recovery.py','payload/inspect_recovery.py')
+base.copy(R/'tools/disk_layout.py','payload/disk_layout.py')
 p=next((R/'tools/hp-kernel/usr/lib/modules').glob('*/kernel/drivers/block/loop.ko.xz'))
 base.add('modules/loop.ko',lzma.decompress(p.read_bytes()),stat.S_IFREG|0o644,p)
 script='''#!/bin/sh
