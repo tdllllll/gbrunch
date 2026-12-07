@@ -261,6 +261,119 @@ def verify_installer_plan_allocation():
 verify_installer_plan_allocation()
 
 
+def verify_native_asset_builder_stages():
+    import prepare_native_assets as asset_builder
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-native-assets-") as td:
+        root = pathlib.Path(td)
+        for relative, payload in (
+            ("build/local-tool-vm/linux-kernel", b"kernel"),
+            ("build/local-tool-vm/initrd.gz", b"initrd"),
+            ("build/compat-probe/compat.ext4", b"compat"),
+            ("build/external-lab-assets/esp-template.fat", b"esp"),
+            ("build/vendor-view/fstab.android-desktop", b"fstab"),
+            ("tools/googlebook_boot_menu.py", b"menu"),
+            ("tools/assemble_native_android.py", b"assembler"),
+            ("tools/assemble_external_lab.py", b"lab"),
+            ("tools/inspect_recovery.py", b"inspector"),
+            ("build/xe-probe/firmware/xe.bin", b"firmware"),
+        ):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+
+        (root / "build/xe-probe/manifest.json").write_text(
+            json.dumps(
+                {
+                    "modules": [
+                        {
+                            "source": "xe.ko",
+                            "name": "xe",
+                            "file": "xe.ko",
+                            "sha256": "1" * 64,
+                        }
+                    ],
+                    "firmware": [{"name": "xe.bin"}],
+                }
+            )
+        )
+        (root / "evidence/module-inventory.json").parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        (root / "evidence/module-inventory.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "file": "xe.ko",
+                        "modinfo": [
+                            "depends=drm,core",
+                            "alias=pci:v00008086d*",
+                        ],
+                    }
+                ]
+            )
+        )
+        (root / "extracted/ruby/gpt.json").parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        boot_guid = "11111111-2222-4333-8444-555555555555"
+        (root / "extracted/ruby/gpt.json").write_text(
+            json.dumps([{"name": "boot_a", "guid": boot_guid}])
+        )
+        native_manifest = {
+            "cmdline": (
+                "console=ttyS0 androidboot.boot_part_uuid="
+                + boot_guid
+                + " androidboot.vbmeta.size=256 "
+                "androidboot.vbmeta.digest="
+                + "a" * 64
+                + " drm.debug=0x1e"
+            )
+        }
+        (root / "build/native-android-gpu/uefi-manifest.json").parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        (root / "build/native-android-gpu/uefi-manifest.json").write_text(
+            json.dumps(native_manifest)
+        )
+        (root / "build/native-android-gpu/grub.cfg").write_text(
+            "menuentry 'test' { linux /kernel " + native_manifest["cmdline"] + " }\n"
+        )
+
+        output = asset_builder.build_native_assets(root, root / "native-assets")
+        manifest = json.loads((output / "native-assets.json").read_text())
+        check(manifest["physical_boot_enabled"] is False)
+        check("androidboot.boot_part_uuid=BOOT_GUID" in manifest["cmdline"])
+        check("androidboot.vbmeta.size=VBMETA_SIZE" in manifest["cmdline"])
+        check("androidboot.vbmeta.digest=VBMETA_DIGEST" in manifest["cmdline"])
+        check(manifest["modules"][0]["depends"] == ["drm", "core"])
+        check(manifest["modules"][0]["aliases"] == ["pci:v00008086d*"])
+        check((output / "firmware/xe.bin").read_bytes() == b"firmware")
+        check("CMDLINE" in (output / "native-grub.cfg").read_text())
+
+        stale = output / "stale.bin"
+        stale.write_bytes(b"stale")
+        asset_builder.build_native_assets(root, output)
+        check(not stale.exists())
+
+        try:
+            asset_builder.build_native_assets(
+                root,
+                output,
+                enable_tested_hp=True,
+            )
+        except ValueError as exc:
+            check("HP boot evidence" in str(exc))
+        else:
+            raise AssertionError("HP boot was enabled without matching evidence")
+
+
+verify_native_asset_builder_stages()
+
+
 def verify_external_lab_asset_manifest_and_archive():
     import tarfile
     import prepare_external_lab_assets as asset_packager
@@ -1705,6 +1818,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/build_standalone_assets.py",
         ROOT / "tools/prepare_standalone_usb_macos.py",
         ROOT / "tools/prepare_external_lab_assets.py",
+        ROOT / "tools/prepare_native_assets.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/build_hp_diagnostics.py",
@@ -1743,6 +1857,7 @@ def verify_write_critical_files_do_not_use_assert():
         "tools/maintain_userdata_guest.py",
         "tools/assemble_native_android.py",
         "tools/assemble_external_lab.py",
+        "tools/prepare_native_assets.py",
         "tools/prepare_cuttlefish.py",
         "tools/stage_security.py",
         "tools/maintain_external_ssd_macos.py",
