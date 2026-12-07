@@ -130,6 +130,9 @@ def verify_native_asset_builder_stages():
         asset_builder.build_native_assets(root, output)
         check(not stale.exists())
 
+        preserved = output / "preserve-on-preflight-failure.bin"
+        preserved.write_bytes(b"keep")
+
         try:
             asset_builder.build_native_assets(
                 root,
@@ -141,7 +144,7 @@ def verify_native_asset_builder_stages():
         else:
             raise AssertionError("HP boot was enabled without matching evidence")
         check(
-            stale.exists(),
+            preserved.exists(),
             "Failed HP evidence preflight should not clear the existing asset tree",
         )
 

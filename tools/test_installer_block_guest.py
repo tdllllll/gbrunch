@@ -3,6 +3,8 @@
 import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
 import shutil
 import dualboot_installer as m
+import installer_plan as plan_engine
+import installer_apply as apply_engine
 import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
@@ -298,8 +300,8 @@ def verify_installer_plan_policy_helpers():
     compatibility["bytes"] = 64 * m.MiB
     source_layout = {"parts": source_parts}
 
-    original_sha_range = m.sha_range
-    m.sha_range = lambda path, offset, size: m.COMPAT_HASH
+    original_sha_range = plan_engine.sha_range
+    plan_engine.sha_range = lambda path, offset, size: m.COMPAT_HASH
     try:
         indexed = m._inspect_source_profile("unused-source", source_layout)
         check(set(indexed) == m.EXPECTED)
@@ -331,7 +333,7 @@ def verify_installer_plan_policy_helpers():
             else:
                 raise AssertionError("Accepted " + message)
 
-        m.sha_range = lambda path, offset, size: "not-the-pinned-hash"
+        plan_engine.sha_range = lambda path, offset, size: "not-the-pinned-hash"
         try:
             m._inspect_source_profile("unused-source", source_layout)
         except ValueError:
@@ -339,7 +341,7 @@ def verify_installer_plan_policy_helpers():
         else:
             raise AssertionError("Accepted an unverified V7 compatibility image")
     finally:
-        m.sha_range = original_sha_range
+        plan_engine.sha_range = original_sha_range
 
     with tempfile.TemporaryDirectory(prefix="gbrunch-window-target-") as td:
         target_path = pathlib.Path(td) / "target.raw"
@@ -490,18 +492,18 @@ def verify_installer_apply_rechecks_os_profile():
             "windows_guids": [windows_guid],
         }
 
-        original_identity = m.identity
-        original_read_layout = m.read_layout
-        original_sha_range = m.sha_range
-        original_validate_plan_layout = m.validate_plan_layout
-        m.identity = lambda path, fixture: (
+        original_identity = apply_engine.identity
+        original_read_layout = apply_engine.read_layout
+        original_sha_range = plan_engine.sha_range
+        original_validate_plan_layout = apply_engine.validate_plan_layout
+        apply_engine.identity = lambda path, fixture: (
             source_identity if str(path) == str(source_path) else target_identity
         )
-        m.read_layout = lambda path: (
+        apply_engine.read_layout = lambda path: (
             source_layout if str(path) == str(source_path) else target_layout
         )
-        m.sha_range = lambda path, offset, size: m.COMPAT_HASH
-        m.validate_plan_layout = lambda *args: None
+        plan_engine.sha_range = lambda path, offset, size: m.COMPAT_HASH
+        apply_engine.validate_plan_layout = lambda *args: None
         try:
             result = m._inspect_apply_disks(
                 plan,
@@ -556,10 +558,10 @@ def verify_installer_apply_rechecks_os_profile():
             else:
                 raise AssertionError("Apply accepted a changed Windows partition identity")
         finally:
-            m.identity = original_identity
-            m.read_layout = original_read_layout
-            m.sha_range = original_sha_range
-            m.validate_plan_layout = original_validate_plan_layout
+            apply_engine.identity = original_identity
+            apply_engine.read_layout = original_read_layout
+            plan_engine.sha_range = original_sha_range
+            apply_engine.validate_plan_layout = original_validate_plan_layout
 
 
 verify_installer_apply_rechecks_os_profile()
@@ -608,7 +610,7 @@ def verify_installer_apply_helpers():
         preparation_log = root / "preparation"
         preparation_log.mkdir()
         observed = {}
-        original_prepare = m.prepare_payloads
+        original_prepare = apply_engine.prepare_payloads
 
         def fake_prepare(plan_arg, log_arg, assets_arg, layout_arg):
             observed["plan"] = plan_arg
@@ -617,7 +619,7 @@ def verify_installer_apply_helpers():
             observed["layout"] = layout_arg
             return {"EFI-SYSTEM": root / "prepared-efi.fat"}
 
-        m.prepare_payloads = fake_prepare
+        apply_engine.prepare_payloads = fake_prepare
         source_layout = {"parts": []}
         try:
             payloads, state = m._prepare_apply_payloads(
@@ -627,7 +629,7 @@ def verify_installer_apply_helpers():
                 source_layout,
             )
         finally:
-            m.prepare_payloads = original_prepare
+            apply_engine.prepare_payloads = original_prepare
 
         check(observed["plan"] is plan)
         check(observed["log"] == preparation_log)
@@ -990,6 +992,17 @@ def verify_disk_layer_dependency_direction():
     disk_imports=imported_modules("tools/disk_layout.py")
     inspector_imports=imported_modules("tools/inspect_recovery.py")
     installer_imports=imported_modules("tools/dualboot_installer.py")
+    plan_imports=imported_modules("tools/installer_plan.py")
+    apply_imports=imported_modules("tools/installer_apply.py")
+    disk_imports=imported_modules("tools/disk_layout.py")
+    check("disk_layout" in plan_imports,
+          "Installer plan must use the shared GPT format layer")
+    check("installer_plan" in apply_imports,
+          "Installer apply must consume the planning layer")
+    check("dualboot_installer" not in plan_imports | apply_imports,
+          "Installer implementation layers must not import the CLI facade")
+    check(not ({"installer_plan", "installer_apply", "dualboot_installer"} & disk_imports),
+          "GPT format layer must not depend on installer policy or orchestration")
 
     def imported_from(relative, module_name):
         tree=ast.parse((ROOT/relative).read_text(),filename=relative)
@@ -1191,6 +1204,8 @@ def verify_build_scripts_are_import_safe():
     import tempfile
     scripts = [
         ROOT / "tools/disk_layout.py",
+        ROOT / "tools/installer_plan.py",
+        ROOT / "tools/installer_apply.py",
         ROOT / "tools/build_vendor_view.py",
         ROOT / "tools/prepare_cuttlefish.py",
         ROOT / "tools/stage_security.py",
@@ -1234,6 +1249,8 @@ def verify_write_critical_files_do_not_use_assert():
         "tools/inspect_recovery.py",
         "tools/prepare_recovery.py",
         "tools/dualboot_installer.py",
+        "tools/installer_plan.py",
+        "tools/installer_apply.py",
         "tools/update_external_ssd_macos.py",
         "tools/maintain_userdata_guest.py",
         "tools/assemble_native_android.py",
