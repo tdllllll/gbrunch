@@ -696,7 +696,7 @@ def _save_original_gpt_snapshot(log, target_layout):
     os.sync()
 
 
-def _prepare_apply_payloads(plan, log, source_layout):
+def _prepare_apply_payloads(plan, log, assets, source_layout):
     """Prepare all target-specific boot assets before touching destination extents."""
     state = dict(
         phase="preparing boot files",
@@ -706,7 +706,7 @@ def _prepare_apply_payloads(plan, log, source_layout):
     )
     save(log, "status.json", state)
     try:
-        payloads = prepare_payloads(plan, log, pathlib.Path("/installer"), source_layout)
+        payloads = prepare_payloads(plan, log, assets, source_layout)
     except Exception as exc:
         state.update(
             phase="failed before installation writes",
@@ -714,7 +714,7 @@ def _prepare_apply_payloads(plan, log, source_layout):
         )
         save(log, "status.json", state)
         raise
-    return payloads
+    return payloads, state
 
 
 def _copy_non_userdata_partitions(
@@ -877,7 +877,6 @@ def _write_and_commit_plan(
     plan,
     source_path,
     target_path,
-    source_layout,
     target_layout,
     payloads,
     log,
@@ -1072,10 +1071,10 @@ def apply_plan(plan, log, assets, confirmation, fixture=False, fault=None):
     _save_original_gpt_snapshot(log, target_layout)
 
     # Payload generation is a preparation phase: it must finish before disk writes.
-    state = dict()
-    payloads = _prepare_apply_payloads(
+    payloads, state = _prepare_apply_payloads(
         plan,
         log,
+        assets,
         source_layout,
     )
     _write_and_commit_plan(
