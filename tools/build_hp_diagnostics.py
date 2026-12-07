@@ -210,10 +210,17 @@ def index_kernel_modules(kernel_dir):
     }
 
 
-def select_module_closure(module_names, module_index):
-    """Return selected modules in dependency-first order with parsed metadata."""
-    selected = {}
-    load_order = []
+def select_module_closure(
+    module_names,
+    module_index,
+    selected=None,
+    load_order=None,
+):
+    """Extend a dependency-first module closure with parsed module metadata."""
+    if selected is None:
+        selected = {}
+    if load_order is None:
+        load_order = []
 
     def select(name):
         normalized_name = name.replace("-", "_")
@@ -894,20 +901,9 @@ def main():
     selected_modules, load_order = select_module_closure(
         EXTRA_MODULES,
         module_index,
-    ) if False else (selected_modules, load_order)
-
-    # Extend the same closure with optional device modules, preserving already
-    # selected core dependencies and the order in which those modules were found.
-    optional_modules, optional_order = select_module_closure(
-        EXTRA_MODULES,
-        {
-            name: path
-            for name, path in module_index.items()
-            if name not in selected_modules
-        },
+        selected_modules,
+        load_order,
     )
-    selected_modules.update(optional_modules)
-    load_order.extend(optional_order)
     extra_order = [
         name for name in load_order
         if name not in core_order
