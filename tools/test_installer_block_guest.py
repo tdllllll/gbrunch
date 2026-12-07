@@ -40,6 +40,68 @@ def verify_cpio_path_guard():
 
 verify_cpio_path_guard()
 
+
+def verify_android_boot_inspector_formats():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-boot-inspector-") as td:
+        root = pathlib.Path(td)
+
+        boot_v3 = bytearray(4096)
+        boot_v3[:8] = b"ANDROID!"
+        struct.pack_into("<I", boot_v3, 20, 1580)
+        struct.pack_into("<I", boot_v3, 40, 3)
+        info_v3 = inspect_recovery.boot(bytes(boot_v3), "boot-v3", root)
+        check(info_v3["header_version"] == 3)
+        check(info_v3["kernel_bytes"] == 0)
+        check(info_v3["ramdisk_bytes"] == 0)
+
+        boot_v4 = bytearray(4096)
+        boot_v4[:8] = b"ANDROID!"
+        struct.pack_into("<I", boot_v4, 20, 1584)
+        struct.pack_into("<I", boot_v4, 40, 4)
+        struct.pack_into("<I", boot_v4, 1580, 16)
+        info_v4 = inspect_recovery.boot(bytes(boot_v4), "boot-v4", root)
+        check(info_v4["header_version"] == 4)
+        check(info_v4["signature_bytes"] == 16)
+
+        vendor_v4 = bytearray(4096)
+        vendor_v4[:8] = b"VNDRBOOT"
+        struct.pack_into("<II", vendor_v4, 8, 4, 4096)
+        struct.pack_into("<I", vendor_v4, 2096, 2128)
+        struct.pack_into("<IIII", vendor_v4, 2112, 0, 0, 0, 0)
+        info_vendor = inspect_recovery.boot(
+            bytes(vendor_v4),
+            "vendor-boot-v4",
+            root,
+        )
+        check(info_vendor["header_version"] == 4)
+        check(info_vendor["page_size"] == 4096)
+        check(info_vendor["fragments"] == [])
+        check((root / "vendor-boot-v4" / "bootconfig").is_file())
+
+        malformed = bytearray(4096)
+        malformed[:8] = b"ANDROID!"
+        struct.pack_into("<I", malformed, 8, 1)
+        struct.pack_into("<I", malformed, 40, 3)
+        try:
+            inspect_recovery.boot(bytes(malformed), "truncated-boot", root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Truncated Android kernel was accepted")
+
+        invalid_vendor = bytearray(vendor_v4)
+        struct.pack_into("<I", invalid_vendor, 12, 3000)
+        try:
+            inspect_recovery.boot(bytes(invalid_vendor), "invalid-vendor", root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid vendor boot page size was accepted")
+
+
+verify_android_boot_inspector_formats()
+
+
 def verify_sparse_recovery_extract():
     with tempfile.TemporaryDirectory(prefix="gbrunch-sparse-extract-") as td:
         root=pathlib.Path(td)

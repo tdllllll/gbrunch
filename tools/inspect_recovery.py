@@ -235,120 +235,197 @@ def extract_cpio(data, output):
     writejson(output / "cpio-inventory.json", rows)
 
 
+def _save_boot_component(destination, filename, payload):
+    """Write one extracted boot component and return its integrity metadata."""
+    path = destination / filename
+    path.write_bytes(payload)
+    return {
+        "file": filename,
+        "bytes": len(payload),
+        "sha256": digest(payload),
+    }
+
+
+def _inspect_android_boot(data, info, destination):
+    """Extract kernel and ramdisk from Android boot header versions 3 and 4."""
+    require(len(data) >= 1580, "Truncated Android boot image header")
+    version = u32(data, 40)
+    require(
+        version in (3, 4),
+        f"Unsupported Android boot header version: {version}",
+    )
+    if version == 4:
+        require(
+            len(data) >= 1584,
+            "Truncated Android boot v4 signature-size field",
+        )
+
+    kernel_size, ramdisk_size = struct.unpack_from("<II", data, 8)
+    header_size = u32(data, 20)
+    kernel_start = 4096
+    ramdisk_start = kernel_start + align(kernel_size, 4096)
+    require(
+        kernel_start + kernel_size <= len(data),
+        "Android kernel exceeds boot image",
+    )
+    require(
+        ramdisk_start + ramdisk_size <= len(data),
+        "Android ramdisk exceeds boot image",
+    )
+
+    info.update(
+        header_version=version,
+        header_bytes=header_size,
+        kernel_bytes=kernel_size,
+        ramdisk_bytes=ramdisk_size,
+        os_version_raw=u32(data, 16),
+        cmdline=data[44:1580].split(b"\0")[0].decode(),
+        signature_bytes=u32(data, 1580) if version == 4 else 0,
+    )
+    if kernel_size:
+        info["kernel"] = _save_boot_component(
+            destination,
+            "kernel",
+            data[kernel_start : kernel_start + kernel_size],
+        )
+
+    if ramdisk_size:
+        ramdisk = data[ramdisk_start : ramdisk_start + ramdisk_size]
+        _save_boot_component(destination, "ramdisk", ramdisk)
+        unpacked = decompress(ramdisk)
+        _save_boot_component(destination, "ramdisk.cpio", unpacked)
+        extract_cpio(unpacked, destination / "ramdisk-files")
+
+
+def _inspect_vendor_boot(data, info, destination):
+    """Extract vendor ramdisk fragments and bootconfig from v3/v4 images."""
+    require(len(data) >= 2128, "Truncated vendor boot image header")
+    version, page_size = struct.unpack_from("<II", data, 8)
+    require(
+        version in (3, 4),
+        f"Unsupported vendor boot header version: {version}",
+    )
+    require(
+        page_size >= 512 and page_size & (page_size - 1) == 0,
+        "Invalid vendor boot page size",
+    )
+
+    ramdisk_size = u32(data, 24)
+    header_size = u32(data, 2096)
+    dtb_size = u32(data, 2100)
+    require(
+        2128 <= header_size <= len(data),
+        "Invalid vendor boot header size",
+    )
+
+    ramdisk_start = align(header_size, page_size)
+    dtb_start = ramdisk_start + align(ramdisk_size, page_size)
+    require(
+        ramdisk_start + ramdisk_size <= len(data),
+        "Vendor ramdisk exceeds image",
+    )
+    require(
+        dtb_start + dtb_size <= len(data),
+        "Vendor DTB exceeds image",
+    )
+    info.update(
+        header_version=version,
+        page_size=page_size,
+        header_bytes=header_size,
+        ramdisk_bytes=ramdisk_size,
+        dtb_bytes=dtb_size,
+        cmdline=data[28:2076].split(b"\0")[0].decode(),
+        board_name=data[2080:2096].split(b"\0")[0].decode(),
+    )
+
+    if dtb_size:
+        _save_boot_component(
+            destination,
+            "dtb",
+            data[dtb_start : dtb_start + dtb_size],
+        )
+
+    table_bytes, fragment_count, entry_size, bootconfig_size = (
+        struct.unpack_from("<IIII", data, 2112)
+    )
+    require(
+        entry_size >= 108 or fragment_count == 0,
+        "Invalid vendor ramdisk fragment entry size",
+    )
+    require(
+        fragment_count * entry_size <= table_bytes,
+        "Vendor ramdisk fragment table is truncated",
+    )
+    table_start = dtb_start + align(dtb_size, page_size)
+    bootconfig_start = table_start + align(table_bytes, page_size)
+    require(
+        bootconfig_start + bootconfig_size <= len(data),
+        "Vendor bootconfig exceeds image",
+    )
+    info.update(
+        table_bytes=table_bytes,
+        fragment_count=fragment_count,
+        entry_bytes=entry_size,
+        bootconfig_bytes=bootconfig_size,
+        fragments=[],
+    )
+
+    for index in range(fragment_count):
+        entry_start = table_start + index * entry_size
+        entry = data[entry_start : entry_start + entry_size]
+        require(
+            len(entry) == entry_size,
+            "Vendor ramdisk fragment entry is truncated",
+        )
+        fragment_size, fragment_offset, fragment_type = struct.unpack_from(
+            "<III",
+            entry,
+        )
+        fragment_name = entry[12:44].split(b"\0")[0].decode() or "platform"
+        require(
+            all(char.isalnum() or char in "_-" for char in fragment_name),
+            f"Unsafe vendor ramdisk fragment name: {fragment_name!r}",
+        )
+        require(
+            fragment_offset + fragment_size <= ramdisk_size,
+            f"Vendor ramdisk fragment {fragment_name!r} exceeds ramdisk",
+        )
+
+        fragment_start = ramdisk_start + fragment_offset
+        fragment = data[fragment_start : fragment_start + fragment_size]
+        output_name = f"fragment-{index}-{fragment_name}"
+        info["fragments"].append(
+            dict(
+                index=index,
+                name=fragment_name,
+                type=fragment_type,
+                offset=fragment_offset,
+                bytes=fragment_size,
+                board_id=list(struct.unpack_from("<16I", entry, 44)),
+            )
+        )
+        _save_boot_component(destination, output_name, fragment)
+        unpacked = decompress(fragment)
+        _save_boot_component(destination, output_name + ".cpio", unpacked)
+        extract_cpio(unpacked, destination / (output_name + "-files"))
+
+    _save_boot_component(
+        destination,
+        "bootconfig",
+        data[bootconfig_start : bootconfig_start + bootconfig_size],
+    )
+
+
 def boot(data, name, output):
+    """Inspect an Android boot or vendor-boot image and extract its components."""
     destination = output / name
     destination.mkdir(exist_ok=True)
     info = {"bytes": len(data), "sha256": digest(data)}
 
-    def save(filename, payload):
-        (destination / filename).write_bytes(payload)
-        return {"file": filename, "bytes": len(payload), "sha256": digest(payload)}
-
     if data[:8] == b"ANDROID!":
-        require(len(data) >= 1580, "Truncated Android boot image header")
-        version = u32(data, 40)
-        require(version in (3, 4), f"Unsupported Android boot header version: {version}")
-        if version == 4:
-            require(len(data) >= 1584, "Truncated Android boot v4 signature-size field")
-        kernel_size, ramdisk_size = struct.unpack_from("<II", data, 8)
-        header_size = u32(data, 20)
-        kernel_start = 4096
-        ramdisk_start = kernel_start + align(kernel_size, 4096)
-        require(kernel_start + kernel_size <= len(data), "Android kernel exceeds boot image")
-        require(ramdisk_start + ramdisk_size <= len(data), "Android ramdisk exceeds boot image")
-
-        info.update(
-            header_version=version,
-            header_bytes=header_size,
-            kernel_bytes=kernel_size,
-            ramdisk_bytes=ramdisk_size,
-            os_version_raw=u32(data, 16),
-            cmdline=data[44:1580].split(b"\0")[0].decode(),
-            signature_bytes=u32(data, 1580) if version == 4 else 0,
-        )
-        if kernel_size:
-            info["kernel"] = save("kernel", data[kernel_start : kernel_start + kernel_size])
-        if ramdisk_size:
-            ramdisk = data[ramdisk_start : ramdisk_start + ramdisk_size]
-            save("ramdisk", ramdisk)
-            unpacked = decompress(ramdisk)
-            save("ramdisk.cpio", unpacked)
-            extract_cpio(unpacked, destination / "ramdisk-files")
-
+        _inspect_android_boot(data, info, destination)
     elif data[:8] == b"VNDRBOOT":
-        require(len(data) >= 2128, "Truncated vendor boot image header")
-        version, page_size = struct.unpack_from("<II", data, 8)
-        require(version in (3, 4), f"Unsupported vendor boot header version: {version}")
-        require(page_size >= 512 and page_size & (page_size - 1) == 0, "Invalid vendor boot page size")
-        ramdisk_size, header_size, dtb_size = u32(data, 24), u32(data, 2096), u32(data, 2100)
-        require(2128 <= header_size <= len(data), "Invalid vendor boot header size")
-        ramdisk_start = align(header_size, page_size)
-        dtb_start = ramdisk_start + align(ramdisk_size, page_size)
-        require(ramdisk_start + ramdisk_size <= len(data), "Vendor ramdisk exceeds image")
-        require(dtb_start + dtb_size <= len(data), "Vendor DTB exceeds image")
-        info.update(
-            header_version=version,
-            page_size=page_size,
-            header_bytes=header_size,
-            ramdisk_bytes=ramdisk_size,
-            dtb_bytes=dtb_size,
-            cmdline=data[28:2076].split(b"\0")[0].decode(),
-            board_name=data[2080:2096].split(b"\0")[0].decode(),
-        )
-
-        if dtb_size:
-            save("dtb", data[dtb_start : dtb_start + dtb_size])
-
-        table_bytes, fragment_count, entry_size, bootconfig_size = struct.unpack_from("<IIII", data, 2112)
-        require(entry_size >= 108 or fragment_count == 0, "Invalid vendor ramdisk fragment entry size")
-        require(fragment_count * entry_size <= table_bytes, "Vendor ramdisk fragment table is truncated")
-        table_start = dtb_start + align(dtb_size, page_size)
-        bootconfig_start = table_start + align(table_bytes, page_size)
-        require(bootconfig_start + bootconfig_size <= len(data), "Vendor bootconfig exceeds image")
-        info.update(
-            table_bytes=table_bytes,
-            fragment_count=fragment_count,
-            entry_bytes=entry_size,
-            bootconfig_bytes=bootconfig_size,
-            fragments=[],
-        )
-
-        for index in range(fragment_count):
-            entry_start = table_start + index * entry_size
-            entry = data[entry_start : entry_start + entry_size]
-            fragment_size, fragment_offset, fragment_type = struct.unpack_from("<III", entry)
-            fragment_name = entry[12:44].split(b"\0")[0].decode() or "platform"
-            require(
-                all(char.isalnum() or char in "_-" for char in fragment_name),
-                f"Unsafe vendor ramdisk fragment name: {fragment_name!r}",
-            )
-            require(
-                fragment_offset + fragment_size <= ramdisk_size,
-                f"Vendor ramdisk fragment {fragment_name!r} exceeds ramdisk",
-            )
-            fragment = data[
-                ramdisk_start + fragment_offset : ramdisk_start + fragment_offset + fragment_size
-            ]
-            output_name = f"fragment-{index}-{fragment_name}"
-            info["fragments"].append(
-                dict(
-                    index=index,
-                    name=fragment_name,
-                    type=fragment_type,
-                    offset=fragment_offset,
-                    bytes=fragment_size,
-                    board_id=list(struct.unpack_from("<16I", entry, 44)),
-                )
-            )
-            save(output_name, fragment)
-            unpacked = decompress(fragment)
-            save(output_name + ".cpio", unpacked)
-            extract_cpio(unpacked, destination / (output_name + "-files"))
-
-        save(
-            "bootconfig",
-            data[bootconfig_start : bootconfig_start + bootconfig_size],
-        )
+        _inspect_vendor_boot(data, info, destination)
     else:
         info["magic"] = data[:16].hex()
 
