@@ -9,7 +9,11 @@ import gzip, hashlib, json, pathlib, stat
 
 R = pathlib.Path(__file__).resolve().parents[1]
 O = R / 'build/native-android-gpu'
-O.mkdir(exist_ok=True)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
 
 
 def entry(name, data, mode, inode):
@@ -22,6 +26,7 @@ def entry(name, data, mode, inode):
 
 
 def build():
+    O.mkdir(parents=True, exist_ok=True)
     stage = R / 'build/xe-probe'
     manifest = json.loads((stage / 'manifest.json').read_text())
     records = json.loads((R / 'evidence/module-inventory.json').read_text())
@@ -34,7 +39,7 @@ def build():
     for m in modules:
         source = stage / 'modules' / m['file']
         b = source.read_bytes()
-        assert hashlib.sha256(b).hexdigest() == m['sha256']
+        require(hashlib.sha256(b).hexdigest() == m['sha256'], 'Kernel module hash mismatch: ' + m['file'])
         entries['lib/modules/' + m['file']] = (stat.S_IFREG | 0o644, b)
         info = metadata[m['source']]['modinfo']
         names = next((x[8:] for x in info if x.startswith('depends=')), '').split(',')
@@ -43,7 +48,7 @@ def build():
         aliases.extend('alias ' + x[6:] + ' ' + m['name'] for x in info if x.startswith('alias='))
     for m in manifest['firmware']:
         b = (stage / 'firmware' / m['name']).read_bytes()
-        assert hashlib.sha256(b).hexdigest() == m['sha256']
+        require(hashlib.sha256(b).hexdigest() == m['sha256'], 'Firmware hash mismatch: ' + m['name'])
         entries['lib/firmware/' + m['name']] = (stat.S_IFREG | 0o644, b)
     for name in ['modules.load', 'modules.load.recovery']:
         entries['lib/modules/' + name] = (stat.S_IFREG | 0o644, ('\n'.join(m['file'] for m in modules) + '\n').encode())
