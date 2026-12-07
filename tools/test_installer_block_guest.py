@@ -369,6 +369,10 @@ def verify_native_asset_builder_stages():
             check("HP boot evidence" in str(exc))
         else:
             raise AssertionError("HP boot was enabled without matching evidence")
+        check(
+            stale.exists(),
+            "Failed HP evidence preflight should not clear the existing asset tree",
+        )
 
 
 verify_native_asset_builder_stages()

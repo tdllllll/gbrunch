@@ -221,9 +221,12 @@ def build_grub_template(root, enable_tested_hp=False):
     )
 
     if enable_tested_hp:
-        evidence = json.loads(
-            (repository / "evidence/native-android-uefi-usb.json").read_text()
+        evidence_path = repository / "evidence/native-android-uefi-usb.json"
+        require(
+            evidence_path.is_file(),
+            "HP boot evidence is incomplete; physical boot remains disabled",
         )
+        evidence = json.loads(evidence_path.read_text())
         require(
             evidence.get("fat_logs_recovered") is True
             and evidence.get("xe_first_stage_loaded") is True
