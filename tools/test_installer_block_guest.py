@@ -926,6 +926,22 @@ def verify_disk_layer_dependency_direction():
     disk_imports=imported_modules("tools/disk_layout.py")
     inspector_imports=imported_modules("tools/inspect_recovery.py")
     installer_imports=imported_modules("tools/dualboot_installer.py")
+
+    def imported_from(relative, module_name):
+        tree=ast.parse((ROOT/relative).read_text(),filename=relative)
+        names=set()
+        for node in ast.walk(tree):
+            if isinstance(node,ast.ImportFrom) and node.module == module_name:
+                names.update(alias.name for alias in node.names)
+        return names
+
+    assembler_disk_names=imported_from("tools/assemble_native_android.py","disk_layout")
+    assembler_inspector_names=imported_from("tools/assemble_native_android.py","inspect_recovery")
+    check("u32" in assembler_disk_names,
+          "Native Android assembler must import integer readers from the GPT utility layer")
+    check("u32" not in assembler_inspector_names,
+          "Recovery inspector must not act as a pass-through for GPT utility names")
+
     check(not (disk_imports & {
         "dualboot_installer","inspect_recovery","toolbox_source",
         "assemble_native_android","assemble_external_lab","build_vendor_view",

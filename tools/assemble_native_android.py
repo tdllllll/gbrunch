@@ -22,10 +22,11 @@ from disk_layout import (
     next_free_gpt_index,
     read_layout,
     require,
+    u32,
 )
 from dualboot_installer import sha_file
 from googlebook_boot_menu import render as render_boot_menu
-from inspect_recovery import align, decompress, u32
+from inspect_recovery import align, decompress
 from prepare_recovery import resolve_recovery
 
 
