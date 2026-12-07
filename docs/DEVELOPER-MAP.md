@@ -69,6 +69,21 @@ owns Android boot v3/v4 headers, `_inspect_vendor_boot()` owns vendor-boot
 v3/v4 headers, and `boot()` only validates the output name, dispatches the
 format parser and writes the common report.
 
+## 2.1 Asset staging and standalone USB preparation
+
+| Stage | Entrypoint | Responsibility |
+| --- | --- | --- |
+| Stage native Android assets | `tools/prepare_native_assets.py` | Joins the local XE manifest with module/firmware inventory; emits a template with target-specific boot and vbmeta tokens |
+| Stage standalone runtime | `tools/build_standalone_assets.py` | Reuses the open-source native asset tree, appends the local vendor-builder overlay to the V7 tool initrd, and writes provenance |
+| Stage external-lab bundle | `tools/prepare_external_lab_assets.py` | Builds an owned EFI loader/ESP, copies local compatibility assets, and creates a hash manifest and archive |
+| Assemble standalone USB contents | `tools/prepare_standalone_guest.py` | Runs only in the marked QEMU preparation VM; writes the disposable USB GPT and installer extents, then verifies GPT, installer partitions and payload readback |
+| Select and prepare a physical USB | `tools/prepare_standalone_usb_macos.py` | macOS host checks whole-disk USB identity, displays the exact erase confirmation, exposes only that USB plus work/source images to QEMU, then verifies the guest result |
+
+The standalone USB path is a two-sided boundary: the macOS wrapper never
+passes internal disks to QEMU, while the guest writer independently requires
+the QEMU marker and exact USB serial before writing. The raw USB is selected
+and confirmed by the operator; it is never auto-discovered as a destination.
+
 The arrows are directional. A low-level module must not import an installer,
 a CLI, a Toolbox screen or a packaging script. In particular,
 \`inspect_recovery.py\` consumes \`disk_layout.py\`; it must never become the
