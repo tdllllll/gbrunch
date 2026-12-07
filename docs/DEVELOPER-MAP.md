@@ -12,7 +12,7 @@ that every research path is fully reproducible on a clean host.
 | Inspect GPT, boot images, liblp and initramfs | `tools/inspect_recovery.py` | `boot()` dispatches to separate Android boot and vendor-boot parsers; GPT primitives live in `disk_layout.py` |
 | Build a local recovery/vendor view | `tools/assemble_native_android.py` or `tools/build_vendor_view.py` | Selects the local source, build assets and output format |
 | Build a QEMU-only external lab view | `tools/assemble_external_lab.py` | Creates a disposable QCOW2 image; does not target physical disks |
-| Plan/apply an internal installation | `tools/installer_console.py` → `tools/dualboot_installer.py` | Console discovers disks and obtains an explicit internal-target selection; engine validates the plan, prepares payloads, writes bounded extents, commits GPT and registers UEFI |
+| Plan/apply an internal installation | `tools/installer_console.py` → `tools/dualboot_installer.py` | Console handles discovery, explicit target selection and exact confirmation; the facade delegates to `installer_plan.py` and `installer_apply.py` |
 | Update an existing external SSD | `tools/update_external_ssd_macos.py --version N` | Version-specific manifest and image selection, host identity guards and verified writes |
 | Initialize or deploy a Toolbox USB | `toolkit/live/root/opt/gbrunch/storage.py` / `trial.py` | USB-only workspace setup and trial deployment |
 | Maintain userdata | `tools/maintain_external_ssd_macos.py` | Host wrapper; `tools/maintain_userdata_guest.py` owns isolated guest operations |
@@ -83,6 +83,24 @@ The standalone USB path is a two-sided boundary: the macOS wrapper never
 passes internal disks to QEMU, while the guest writer independently requires
 the QEMU marker and exact USB serial before writing. The raw USB is selected
 and confirmed by the operator; it is never auto-discovered as a destination.
+
+### Installer internals
+
+```
+installer_console.py
+    -> dualboot_installer.py  (CLI + compatibility exports)
+        -> installer_plan.py  (device identity, source/Windows policy, allocation)
+            -> disk_layout.py (GPT format parsing and metadata)
+        -> installer_apply.py (payload preparation, bounded writes, GPT transaction)
+            -> installer_plan.py
+            -> disk_layout.py
+```
+
+`dualboot_installer.py` remains the stable import/CLI surface for existing
+callers. The implementation layers do not import the facade; GPT byte-format
+code does not depend on installer policy. USB initrd and USB/standalone source
+bundles must include both implementation modules plus their transitive local
+dependencies (`toolbox_source.py` and `prepare_recovery.py` for NBD identity).
 
 The arrows are directional. A low-level module must not import an installer,
 a CLI, a Toolbox screen or a packaging script. In particular,
