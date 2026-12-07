@@ -3,16 +3,16 @@
 Default operation is plan. Windows filesystems are never mounted or resized.
 Source is V7 external SSD; Google bytes are copied locally, never distributed.
 """
-import argparse,fcntl,hashlib,json,os,pathlib,re,stat,struct,subprocess,uuid,zlib,tempfile,shutil
-from inspect_recovery import gpt
+import argparse,fcntl,hashlib,json,os,pathlib,re,stat,struct,subprocess,uuid,tempfile,shutil
+from disk_layout import (
+ capacity, gpt, gpt_payload, next_free_gpt_index, read_layout, require,
+)
 from googlebook_boot_menu import render as render_boot_menu
 MiB=1<<20;GiB=1<<30
 ESP='c12a7328-f81f-11d2-ba4b-00a0c93ec93b';BASIC='ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
 COMPAT_HASH='77cb6ec0e399a944a020b5d7d55d03dbd1bb5a2ba01012be91d315987ab69722'
 SOURCE_GUIDS={'GBRUNCH':'4ab7c001-7400-4bab-b412-43cbd52b9fb1','GBVENDOR':'4ab7c002-7400-4bab-b412-43cbd52b9fb1','GBLOG':'4ab7c003-7400-4bab-b412-43cbd52b9fb1'}
 EXPECTED={'userdata','KERN-A','super','KERN-B','ROOT-B','KERN-C','ROOT-C','OEM','ota_recovery_a','ota_recovery_b','EFI-SYSTEM','boot_a','boot_b','vbmeta_a','vbmeta_b','metadata','init_boot_a','init_boot_b','vendor_boot_a','vendor_boot_b','pvmfw_a','pvmfw_b','misc','RWFW-A','RWFW-B','recovery_a','recovery_b','desktop_security_persist','desktop_security_storage','frp_persist','GBRUNCH','GBVENDOR','GBLOG'}
-def require(value,message):
- if not value:raise ValueError(message)
 def sha_file(path,chunk_size=4*MiB,progress=None):
  path=pathlib.Path(path)
  total=path.stat().st_size
@@ -33,10 +33,6 @@ def sha_range(path,offset,size):
    b=f.read(min(size,4*MiB));require(bool(b),'Short read');h.update(b);size-=len(b)
  return h.hexdigest()
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-def capacity(path):
- s=os.stat(path)
- if stat.S_ISREG(s.st_mode):return s.st_size
- with open(path,'rb',buffering=0) as f:return struct.unpack('Q',fcntl.ioctl(f,0x80081272,bytes(8)))[0]
 def identity(path,fixture=False):
  p=pathlib.Path(path).resolve();s=p.stat()
  if fixture:
@@ -73,42 +69,6 @@ def standalone_loop_identity(path,st):
  with open(path,'rb') as f:require(struct.unpack('I',fcntl.ioctl(f,0x125e,bytes(4)))[0]==1,'Source loop must be read-only')
  require(capacity(path)==ss.st_size,'Loop must expose the complete source image')
  return dict(path=str(path),bytes=ss.st_size,rdev=st.st_rdev,sysfs=str(sys.resolve()),serial='USB-IMAGE:'+parent['serial'],usb=True,payload_identity=marker,parent_usb=parent)
-def read_layout(path,allowed_entry_counts=(128,),allow_hybrid_mbr=False,require_backup_at_end=True):
- """Read a checked GPT snapshot; callers retain their own media/profile policy."""
- with open(path,'rb',buffering=0) as f:
-  parts=gpt(f)
-  f.seek(0);mbr=f.read(512);header=f.read(512)
-  require(len(mbr)==512 and len(header)==512,'Truncated protective MBR or primary GPT header')
-  table_lba,count,entry_size=struct.unpack_from('<QII',header,72)
-  require(table_lba==2 and count in allowed_entry_counts and entry_size==128,'Unsupported GPT geometry')
-  table_bytes=count*entry_size
-  require(table_bytes>0 and table_bytes%512==0,'GPT entry array must occupy whole sectors')
-  table_sectors=table_bytes//512
-  backup=struct.unpack_from('<Q',header,32)[0]
-  stream_size=capacity(path)
-  require(backup*512+512<=stream_size,'Backup GPT header exceeds disk')
-  if require_backup_at_end:
-   require((backup+1)*512==stream_size,'GPT must already match disk size')
-  f.seek(backup*512);backup_header=f.read(512)
-  require(len(backup_header)==512 and backup_header[:8]==b'EFI PART','Invalid backup GPT header')
-  backup_table_lba,backup_count,backup_entry_size=struct.unpack_from('<QII',backup_header,72)
-  require((backup_count,backup_entry_size)==(count,entry_size),'Primary/backup GPT geometry differs')
-  require(backup_table_lba+table_sectors==backup,'Backup GPT entry array is not adjacent to its header')
-  f.seek(table_lba*512);table=f.read(table_bytes)
-  require(len(table)==table_bytes,'Truncated primary GPT entry array')
-  f.seek(backup_table_lba*512);tail=f.read(table_bytes+512)
-  require(len(tail)==table_bytes+512 and tail[:table_bytes]==table,'Primary/backup GPT entry arrays differ')
- require(mbr[510:]==b'\x55\xaa','Invalid protective MBR signature')
- protective=any(mbr[446+i*16+4]==0xee for i in range(4))
- require(protective,'Protective GPT MBR entry is missing')
- if not allow_hybrid_mbr:
-  require(mbr[450]==0xee and all(mbr[446+i*16+4]==0 for i in [1,2,3]),'Hybrid MBR refused')
- spans=sorted((p['offset'],p['offset']+p['bytes']) for p in parts)
- require(all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),'Overlapping GPT partitions')
- first,last=struct.unpack_from('<QQ',header,40)
- require(all(first*512<=a<b<=(last+1)*512 for a,b in spans),'Partition outside usable GPT range')
- return dict(parts=parts,mbr=mbr,header=header,table=table,tail=tail,backup=backup,
-             table_sectors=table_sectors,hash=hashlib.sha256(mbr+header+table+tail).hexdigest())
 def unmounted(path):
  name=pathlib.Path(path).resolve().name;sys=pathlib.Path('/sys/class/block')/name
  nodes=[sys,*[p for p in sys.glob(name+'*') if (p/'partition').exists()]]
@@ -158,34 +118,6 @@ def make_plan(source,target,userdata_gib=32,fixture=False):
  value=dict(version=1,source=si,target=ti,source_gpt_sha256=sl['hash'],target_gpt_sha256=tl['hash'],source_compat_sha256=COMPAT_HASH,existing_partitions=tl['parts'],new_partitions=new,allocation_start=gap[0],allocation_end=cursor,required_bytes=total,userdata_gib=userdata_gib,fixture=fixture,windows_guids=windows,userdata='fresh; external Android data is preserved, not migrated',boot_order='new GBRUNCH entry appended; existing Windows priority is retained')
  value['plan_sha256']=digest(value);return value
 
-def next_free_gpt_index(table,entry_count,entry_size=128,reserved=()):
- require(entry_size==128 and len(table)==entry_count*entry_size,'Unsupported GPT entry geometry')
- reserved=set(reserved)
- for index in range(entry_count):
-  number=index+1
-  if number not in reserved and not any(table[index*entry_size:index*entry_size+16]):
-   return number
- raise ValueError('GPT has no free partition entry')
-
-def gpt_payload(layout,new,disk_bytes=None):
- table=bytearray(layout['table'])
- require(len(table)%512==0,'GPT entry table is not sector aligned')
- table_sectors=len(table)//512
- require(table_sectors>0,'GPT entry table is empty')
- for p in new:
-  off=(p['index']-1)*128;require(not any(table[off:off+128]),'Planned GPT slot is occupied')
-  ent=bytearray(128);ent[:16]=uuid.UUID(p['type_guid']).bytes_le;ent[16:32]=uuid.UUID(p['guid']).bytes_le;struct.pack_into('<QQQ',ent,32,p['offset']//512,(p['offset']+p['bytes'])//512-1,p['attributes']);n=p['name'].encode('utf-16le');require(len(n)<=72,'Partition name too long');ent[56:56+len(n)]=n;table[off:off+128]=ent
- backup_lba=layout['backup']
- header=bytearray(layout['header'])
- if disk_bytes is not None:
-  require(disk_bytes%512==0,'Disk size must be sector aligned')
-  backup_lba=disk_bytes//512-1
-  require(backup_lba>table_sectors+2,'Disk is too small for the expanded GPT')
-  struct.pack_into('<Q',header,32,backup_lba)
-  struct.pack_into('<Q',header,48,backup_lba-table_sectors-1)
- struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0);struct.pack_into('<I',header,16,zlib.crc32(header[:92]))
- backup=bytearray(header);struct.pack_into('<QQ',backup,24,backup_lba,1);struct.pack_into('<Q',backup,72,backup_lba-table_sectors);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]))
- return bytes(table),bytes(header),bytes(backup)
 def validate_plan_layout(plan,source_layout,target_layout):
  existing=target_layout['parts'];old_guids={p['guid'] for p in existing};old_indices={p['index'] for p in existing};by={p['name']:p for p in source_layout['parts']};new=plan['new_partitions']
  require(len(new)==len(by) and {p['source_name'] for p in new}==set(by),'Plan does not cover the source profile')

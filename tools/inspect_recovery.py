@@ -6,14 +6,9 @@ import hashlib
 import json
 import pathlib
 import struct
+
+from disk_layout import gpt, require
 import subprocess
-import uuid
-import zlib
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def read_exact(stream, length, description):
@@ -37,88 +32,6 @@ def digest(data):
 
 def writejson(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
-
-
-def gpt(stream):
-    """Read and cross-check primary and backup GPT headers and entry arrays."""
-    stream.seek(0, 2)
-    image_size = stream.tell()
-    require(image_size >= 1024, "Image is too small to contain GPT headers")
-
-    stream.seek(512)
-    header = read_exact(stream, 512, "primary GPT header")
-    require(header[:8] == b"EFI PART", "Invalid primary GPT signature")
-    header_size = u32(header, 12)
-    require(92 <= header_size <= 512, "Invalid primary GPT header size")
-
-    header_for_crc = bytearray(header[:header_size])
-    header_crc = u32(header, 16)
-    header_for_crc[16:20] = bytes(4)
-    require(zlib.crc32(header_for_crc) == header_crc, "Primary GPT header CRC mismatch")
-
-    table_lba, entry_count, entry_size = struct.unpack_from("<QII", header, 72)
-    require(entry_count > 0, "Primary GPT has no partition entries")
-    require(entry_size >= 128 and entry_size % 8 == 0, "Invalid GPT entry size")
-    table_bytes = entry_count * entry_size
-    require(table_lba * 512 + table_bytes <= image_size, "Primary GPT entry array exceeds image")
-
-    stream.seek(table_lba * 512)
-    entries = read_exact(stream, table_bytes, "primary GPT entry array")
-    require(zlib.crc32(entries) == u32(header, 88), "Primary GPT entry-array CRC mismatch")
-
-    backup_lba = struct.unpack_from("<Q", header, 32)[0]
-    require(backup_lba * 512 + 512 <= image_size, "Backup GPT header exceeds image")
-    stream.seek(backup_lba * 512)
-    backup_header = read_exact(stream, 512, "backup GPT header")
-    require(backup_header[:8] == b"EFI PART", "Invalid backup GPT signature")
-
-    backup_size = u32(backup_header, 12)
-    require(92 <= backup_size <= 512, "Invalid backup GPT header size")
-    backup_for_crc = bytearray(backup_header[:backup_size])
-    backup_crc = u32(backup_header, 16)
-    backup_for_crc[16:20] = bytes(4)
-    require(zlib.crc32(backup_for_crc) == backup_crc, "Backup GPT header CRC mismatch")
-
-    backup_table_lba, backup_count, backup_entry_size = struct.unpack_from(
-        "<QII", backup_header, 72
-    )
-    require(
-        (backup_count, backup_entry_size) == (entry_count, entry_size),
-        "Primary and backup GPT geometries differ",
-    )
-    backup_table_bytes = backup_count * backup_entry_size
-    require(
-        backup_table_lba * 512 + backup_table_bytes <= image_size,
-        "Backup GPT entry array exceeds image",
-    )
-    stream.seek(backup_table_lba * 512)
-    backup_entries = read_exact(stream, backup_table_bytes, "backup GPT entry array")
-    require(zlib.crc32(backup_entries) == u32(backup_header, 88), "Backup GPT entry-array CRC mismatch")
-    require(backup_entries == entries, "Primary and backup GPT entry arrays differ")
-
-    partitions = []
-    for index in range(entry_count):
-        entry = entries[index * entry_size : (index + 1) * entry_size]
-        if not any(entry[:16]):
-            continue
-
-        first_lba, last_lba, attributes = struct.unpack_from("<QQQ", entry, 32)
-        require(first_lba <= last_lba, f"Invalid LBA range in GPT entry {index + 1}")
-        name = entry[56:128].decode("utf-16le").rstrip("\0")
-        partitions.append(
-            dict(
-                index=index + 1,
-                name=name,
-                offset=first_lba * 512,
-                bytes=(last_lba - first_lba + 1) * 512,
-                first_lba=first_lba,
-                last_lba=last_lba,
-                attributes=attributes,
-                type_guid=str(uuid.UUID(bytes_le=entry[:16])),
-                guid=str(uuid.UUID(bytes_le=entry[16:32])),
-            )
-        )
-    return partitions
 
 
 def _check_table_range(offset, count, entry_size, available, name, minimum_size):
