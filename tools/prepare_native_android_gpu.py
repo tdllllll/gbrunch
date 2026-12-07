@@ -152,7 +152,7 @@ def build_module_metadata_entries(
     module_list = "\n".join(
         module["file"]
         for module in modules
-    ) + "\n"
+    )
     metadata_files = {
         "modules.load": module_list,
         "modules.load.recovery": module_list,
