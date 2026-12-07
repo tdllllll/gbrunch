@@ -246,7 +246,6 @@ def build_asset_manifest(
     physical_boot_enabled,
 ):
     """Create the manifest describing module, firmware and staged-file provenance."""
-    repository = pathlib.Path(root)
     destination = pathlib.Path(output)
     return {
         "scope": (
