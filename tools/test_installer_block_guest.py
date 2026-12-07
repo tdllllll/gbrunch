@@ -9,6 +9,7 @@ import assemble_native_android as native_builder
 import build_hp_diagnostics as hp_builder
 import build_installer_usb as installer_builder
 import update_external_ssd_macos as external_updater
+import build_compat_probe as compat_probe_builder
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 

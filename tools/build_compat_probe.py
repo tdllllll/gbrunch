@@ -530,7 +530,7 @@ def write_manifest(build_dir, filesystem, view, imports, layout, partition):
         "original_partition_count": len(layout["parts"]),
     }
     (build_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\\n"
+        json.dumps(manifest, indent=2) + "\n"
     )
     print(
         json.dumps(
