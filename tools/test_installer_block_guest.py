@@ -260,6 +260,77 @@ def verify_installer_plan_allocation():
 verify_installer_plan_allocation()
 
 
+def verify_standalone_asset_builder():
+    import gzip
+    import build_standalone_assets as asset_builder
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-standalone-assets-") as td:
+        root = pathlib.Path(td)
+        native = root / "build/native-assets"
+        native.mkdir(parents=True)
+        (native / "native-assets.json").write_text(
+            json.dumps(
+                {
+                    "cmdline": "console=ttyS0 drm.debug=0x1e",
+                    "files": {},
+                }
+            )
+        )
+        (native / "asset.bin").write_bytes(b"native asset")
+        compat = root / "build/compat-wifi-v7/compat.ext4"
+        compat.parent.mkdir(parents=True)
+        compat.write_bytes(b"compat filesystem")
+        base_initrd = root / "build/gbrunch-compat-v7-kit/initrd.gz"
+        base_initrd.parent.mkdir(parents=True)
+        base_initrd.write_bytes(gzip.compress(b"base-initrd", mtime=0))
+        modules = root / "build/local-tool-vm/modules.json"
+        modules.parent.mkdir(parents=True)
+        modules.write_text('{"modules": []}')
+
+        tools_dir = root / "tools"
+        tools_dir.mkdir()
+        (tools_dir / "native_vendor_in_vm.py").write_text("print('builder')\n")
+        (tools_dir / "graphics_client_domains.json").write_text("{}\n")
+        (tools_dir / "googlebook_boot_menu.py").write_text("def render(): pass\n")
+        (tools_dir / "build_standalone_assets.py").write_text("# builder source\n")
+
+        output = asset_builder.build_standalone_assets(root, root / "out")
+        check((output / "asset.bin").read_bytes() == b"native asset")
+        check((output / "compat.ext4").read_bytes() == b"compat filesystem")
+        check((output / "googlebook_boot_menu.py").is_file())
+        check((output / "rebuild-source" / "build_standalone_assets.py").is_file())
+
+        initrd = gzip.decompress((output / "tool-initrd.gz").read_bytes())
+        for name in (
+            b"init\0",
+            b"payload/native_vendor_in_vm.py\0",
+            b"payload/graphics_client_domains.json\0",
+            b"payload/modules.json\0",
+            b"TRAILER!!!\0",
+        ):
+            check(name in initrd, "Standalone initrd omitted " + repr(name))
+
+        provenance = json.loads(
+            (output / "standalone-runtime-provenance.json").read_text()
+        )
+        check(len(provenance["base_v7_initrd_sha256"]) == 64)
+        manifest = json.loads((output / "native-assets.json").read_text())
+        check(manifest["cmdline"] == "console=ttyS0 drm.debug=0")
+        check("asset.bin" in manifest["files"])
+        check(
+            manifest["files"]["asset.bin"]
+            == hashlib.sha256(b"native asset").hexdigest()
+        )
+
+        stale = output / "stale-from-previous-run.bin"
+        stale.write_bytes(b"stale")
+        asset_builder.build_standalone_assets(root, output)
+        check(not stale.exists(), "Standalone output retained a stale file")
+
+
+verify_standalone_asset_builder()
+
+
 def verify_standalone_source_and_installer_payload_guards():
     with tempfile.TemporaryDirectory(prefix="gbrunch-standalone-source-hash-") as td:
         root = pathlib.Path(td)
@@ -1523,6 +1594,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/stage_security.py",
         ROOT / "tools/prepare_recovery.py",
         ROOT / "tools/prepare_standalone_guest.py",
+        ROOT / "tools/build_standalone_assets.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/build_hp_diagnostics.py",
