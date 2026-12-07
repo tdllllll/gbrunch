@@ -343,16 +343,19 @@ def verify_native_asset_builder_stages():
             "menuentry 'test' { linux /kernel " + native_manifest["cmdline"] + " }\n"
         )
 
-        try:
-            asset_builder.stage_firmware(
-                root,
-                root / "unsafe-output",
-                [{"name": "../outside.bin"}],
-            )
-        except ValueError as exc:
-            check("Unsafe firmware path" in str(exc))
-        else:
-            raise AssertionError("Firmware path traversal was accepted")
+        for invalid_name in (None, 7, "", "../outside.bin", "/tmp/outside.bin", r"nested\\..\\outside.bin"):
+            try:
+                asset_builder.stage_firmware(
+                    root,
+                    root / "unsafe-output",
+                    [{"name": invalid_name}],
+                )
+            except (TypeError, ValueError) as exc:
+                check("Unsafe firmware path" in str(exc))
+            else:
+                raise AssertionError(
+                    "Unsafe firmware path was accepted: " + repr(invalid_name)
+                )
         check(not (root / "outside.bin").exists())
 
         output = asset_builder.build_native_assets(root, root / "native-assets")

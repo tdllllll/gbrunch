@@ -145,11 +145,13 @@ def stage_firmware(root, output, firmware_manifest):
 
     for firmware in firmware_manifest:
         filename = firmware["name"]
+        require(
+            isinstance(filename, str) and bool(filename),
+            "Unsafe firmware path in XE manifest: " + repr(filename),
+        )
         relative = pathlib.PurePosixPath(filename)
         require(
-            isinstance(filename, str)
-            and bool(filename)
-            and "\\" not in filename
+            "\\" not in filename
             and not relative.is_absolute()
             and relative.as_posix() == filename
             and all(part not in ("", ".", "..") for part in relative.parts),

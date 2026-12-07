@@ -2,7 +2,6 @@
 """Build the V7 standalone installer locally, then prepare one explicitly selected USB."""
 
 import argparse
-import datetime
 import gzip
 import hashlib
 import json
