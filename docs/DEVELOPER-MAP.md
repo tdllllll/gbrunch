@@ -50,6 +50,25 @@ workflow module
 validated output / report
 \`\`\`
 
+The installer path is deliberately split between presentation and policy:
+
+1. `installer_console.py` filters sysfs whole-disk candidates, records inspection
+   failures, requires exactly one verified source, and accepts only a listed
+   internal destination selected by the operator.
+2. It displays the generated partition plan and requires the exact plan-derived
+   confirmation token. It never selects a target automatically.
+3. `dualboot_installer.py` rechecks disk identity, source profile, Windows
+   partition identity and GPT snapshots before preparing any payload.
+4. Prepared EFI/log images are copied only into plan-bounded extents and read
+   back. The userdata formatter is bounded by the planned userdata extent.
+5. GPT is committed backup-first, then primary, read back and rolled back on
+   an interrupted or failed commit. UEFI registration happens after GPT commit.
+
+Recovery image parsing follows the same ownership rule: `_inspect_android_boot()`
+owns Android boot v3/v4 headers, `_inspect_vendor_boot()` owns vendor-boot
+v3/v4 headers, and `boot()` only validates the output name, dispatches the
+format parser and writes the common report.
+
 The arrows are directional. A low-level module must not import an installer,
 a CLI, a Toolbox screen or a packaging script. In particular,
 \`inspect_recovery.py\` consumes \`disk_layout.py\`; it must never become the
