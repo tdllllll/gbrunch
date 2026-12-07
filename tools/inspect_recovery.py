@@ -418,6 +418,12 @@ def _inspect_vendor_boot(data, info, destination):
 
 def boot(data, name, output):
     """Inspect an Android boot or vendor-boot image and extract its components."""
+    require(
+        bool(name)
+        and name not in (".", "..")
+        and all(char.isalnum() or char in "_-." for char in name),
+        f"Unsafe boot image output name: {name!r}",
+    )
     destination = output / name
     destination.mkdir(exist_ok=True)
     info = {"bytes": len(data), "sha256": digest(data)}

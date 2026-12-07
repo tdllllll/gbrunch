@@ -89,6 +89,13 @@ def verify_android_boot_inspector_formats():
         else:
             raise AssertionError("Truncated Android kernel was accepted")
 
+        try:
+            inspect_recovery.boot(bytes(4096), "../escape", root)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unsafe boot output name was accepted")
+
         invalid_vendor = bytearray(vendor_v4)
         struct.pack_into("<I", invalid_vendor, 12, 3000)
         try:
