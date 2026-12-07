@@ -516,7 +516,6 @@ def verify_compat_probe_gpt_extension():
             check(image.read(filesystem.stat().st_size) == filesystem.read_bytes())
 
 
-verify_compat_probe_gpt_extension()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
@@ -651,6 +650,7 @@ def verify_shared_gpt_layout():
                 make_gpt_fixture(image,count)
 
 verify_shared_gpt_layout()
+verify_compat_probe_gpt_extension()
 
 def verify_vendor_builder_uses_shared_gpt_writer():
     import importlib.util
