@@ -314,7 +314,7 @@ def verify_standalone_usb_gpt_builder():
             == [partition["guid"] for partition in gpt["partitions"]]
         )
 
-    for invalid_size in (28 * m.GiB, usb_bytes + 1):
+    for invalid_size in (26 * m.GiB, usb_bytes + 1):
         try:
             standalone_preparer.build_target_gpt(invalid_size)
         except ValueError:
