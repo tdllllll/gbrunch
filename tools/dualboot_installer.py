@@ -409,35 +409,16 @@ def _allocate_new_partitions(source_layout, target_layout, userdata_gib, fixture
     return new_partitions, allocation_start, cursor, total_bytes
 
 
-def make_plan(source, target, userdata_gib=32, fixture=False):
-    """Inspect both disks and create a checksummed, non-writing install plan."""
-    source_identity = identity(source, fixture)
-    target_identity = identity(target, fixture)
-    require(
-        source_identity["path"] != target_identity["path"]
-        and (fixture or source_identity["rdev"] != target_identity["rdev"]),
-        "Source and destination are the same disk",
-    )
-
-    if not fixture:
-        require(
-            source_identity["usb"],
-            "Source must be the external USB Googlebook SSD",
-        )
-        require(
-            not target_identity["usb"],
-            "Destination must be an internal disk",
-        )
-        unmounted(source)
-        unmounted(target)
-
+def _validate_userdata_size(userdata_gib, fixture):
+    """Accept only the supported userdata sizes, plus the test-only zero mode."""
     require(
         userdata_gib in (16, 32, 48, 64) or (fixture and userdata_gib == 0),
         "Unsupported userdata size",
     )
 
-    source_layout = read_layout(source)
-    target_layout = read_layout(target)
+
+def _inspect_source_profile(source, source_layout):
+    """Verify the complete known source profile and its immutable V7 payload."""
     source_by_name = {
         partition["name"]: partition
         for partition in source_layout["parts"]
@@ -467,7 +448,11 @@ def make_plan(source, target, userdata_gib=32, fixture=False):
         ) == COMPAT_HASH,
         "Source must contain the tested V7 compatibility image",
     )
+    return source_by_name
 
+
+def _inspect_windows_target(target, target_layout):
+    """Require a clean Windows target with an ESP and an identifiable NTFS volume."""
     target_partitions = target_layout["parts"]
     require(
         not any(
@@ -491,6 +476,10 @@ def make_plan(source, target, userdata_gib=32, fixture=False):
             target_stream.seek(partition["offset"])
             boot_sector = target_stream.read(512)
             require(
+                len(boot_sector) == 512,
+                "Could not read the complete Windows partition boot sector",
+            )
+            require(
                 boot_sector[3:11] != b"-FVE-FS-",
                 "BitLocker volume detected; disable/decrypt it before installation",
             )
@@ -501,6 +490,36 @@ def make_plan(source, target, userdata_gib=32, fixture=False):
         bool(windows_guids),
         "Destination must contain an identifiable NTFS Windows partition",
     )
+    return windows_guids
+
+
+def make_plan(source, target, userdata_gib=32, fixture=False):
+    """Inspect both disks and create a checksummed, non-writing install plan."""
+    source_identity = identity(source, fixture)
+    target_identity = identity(target, fixture)
+    require(
+        source_identity["path"] != target_identity["path"]
+        and (fixture or source_identity["rdev"] != target_identity["rdev"]),
+        "Source and destination are the same disk",
+    )
+
+    if not fixture:
+        require(
+            source_identity["usb"],
+            "Source must be the external USB Googlebook SSD",
+        )
+        require(
+            not target_identity["usb"],
+            "Destination must be an internal disk",
+        )
+        unmounted(source)
+        unmounted(target)
+
+    _validate_userdata_size(userdata_gib, fixture)
+    source_layout = read_layout(source)
+    target_layout = read_layout(target)
+    source_by_name = _inspect_source_profile(source, source_layout)
+    windows_guids = _inspect_windows_target(target, target_layout)
 
     (
         new_partitions,
@@ -521,7 +540,7 @@ def make_plan(source, target, userdata_gib=32, fixture=False):
         source_gpt_sha256=source_layout["hash"],
         target_gpt_sha256=target_layout["hash"],
         source_compat_sha256=COMPAT_HASH,
-        existing_partitions=target_partitions,
+        existing_partitions=target_layout["parts"],
         new_partitions=new_partitions,
         allocation_start=allocation_start,
         allocation_end=allocation_end,
@@ -536,7 +555,6 @@ def make_plan(source, target, userdata_gib=32, fixture=False):
     )
     plan["plan_sha256"] = digest(plan)
     return plan
-
 
 def _validate_planned_partition(
     partition,

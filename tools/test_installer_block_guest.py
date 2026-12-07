@@ -189,6 +189,148 @@ def verify_installer_plan_allocation():
 verify_installer_plan_allocation()
 
 
+def verify_installer_plan_policy_helpers():
+    source_parts = []
+    for name in sorted(m.EXPECTED):
+        source_parts.append(
+            {
+                "name": name,
+                "guid": m.SOURCE_GUIDS.get(name, str(uuid.uuid4())),
+                "offset": 0,
+                "bytes": 1,
+                "attributes": 0,
+                "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            }
+        )
+    compatibility = next(
+        partition for partition in source_parts
+        if partition["name"] == "GBRUNCH"
+    )
+    compatibility["bytes"] = 64 * m.MiB
+    source_layout = {"parts": source_parts}
+
+    original_sha_range = m.sha_range
+    m.sha_range = lambda path, offset, size: m.COMPAT_HASH
+    try:
+        indexed = m._inspect_source_profile("unused-source", source_layout)
+        check(set(indexed) == m.EXPECTED)
+
+        for mutate, message in (
+            (
+                lambda parts: parts.pop(),
+                "incomplete source profile",
+            ),
+            (
+                lambda parts: next(
+                    part for part in parts if part["name"] == "GBRUNCH"
+                ).update(guid=str(uuid.uuid4())),
+                "invalid compatibility GUID",
+            ),
+            (
+                lambda parts: next(
+                    part for part in parts if part["name"] == "GBRUNCH"
+                ).update(bytes=32 * m.MiB),
+                "invalid compatibility partition size",
+            ),
+        ):
+            modified = [dict(part) for part in source_parts]
+            mutate(modified)
+            try:
+                m._inspect_source_profile("unused-source", {"parts": modified})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Accepted " + message)
+
+        m.sha_range = lambda path, offset, size: "not-the-pinned-hash"
+        try:
+            m._inspect_source_profile("unused-source", source_layout)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted an unverified V7 compatibility image")
+    finally:
+        m.sha_range = original_sha_range
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-window-target-") as td:
+        target_path = pathlib.Path(td) / "target.raw"
+        target_path.write_bytes(bytes(2 * m.MiB))
+        windows_guid = str(uuid.uuid4())
+        target_parts = [
+            {
+                "name": "WINDOWS-ESP",
+                "type_guid": m.ESP,
+                "guid": str(uuid.uuid4()),
+                "offset": 0,
+                "bytes": m.MiB,
+            },
+            {
+                "name": "Windows",
+                "type_guid": m.BASIC,
+                "guid": windows_guid,
+                "offset": m.MiB,
+                "bytes": m.MiB,
+            },
+        ]
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"NTFS    ")
+        check(
+            m._inspect_windows_target(target_path, {"parts": target_parts})
+            == [windows_guid]
+        )
+
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"-FVE-FS-")
+        try:
+            m._inspect_windows_target(target_path, {"parts": target_parts})
+        except ValueError as exc:
+            check("BitLocker" in str(exc))
+        else:
+            raise AssertionError("Accepted a BitLocker-protected Windows volume")
+
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"FAT     ")
+        try:
+            m._inspect_windows_target(target_path, {"parts": target_parts})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted a destination without NTFS Windows")
+
+        occupied = [dict(part) for part in target_parts]
+        occupied.append(
+            {
+                "name": "GBRUNCH",
+                "type_guid": m.BASIC,
+                "guid": str(uuid.uuid4()),
+                "offset": 0,
+                "bytes": 512,
+            }
+        )
+        try:
+            m._inspect_windows_target(target_path, {"parts": occupied})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted an existing GBRUNCH target partition")
+
+    for size in (16, 32, 48, 64):
+        m._validate_userdata_size(size, fixture=False)
+    try:
+        m._validate_userdata_size(0, fixture=False)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Accepted live userdata size zero")
+    m._validate_userdata_size(0, fixture=True)
+
+
+verify_installer_plan_policy_helpers()
+
+
 def verify_installer_apply_helpers():
     with tempfile.TemporaryDirectory(prefix="gbrunch-apply-helper-") as td:
         root = pathlib.Path(td)
