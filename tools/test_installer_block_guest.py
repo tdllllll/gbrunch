@@ -6,6 +6,7 @@ import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
 import assemble_native_android as native_builder
+import build_hp_diagnostics as hp_builder
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -300,6 +301,48 @@ def verify_native_builder_mbr_update():
 
 
 verify_native_builder_mbr_update()
+
+
+def verify_hp_diagnostic_module_closure():
+    import lzma
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-module-closure-") as td:
+        root = pathlib.Path(td)
+        module_index = {}
+        for name in ("dep", "core", "usb"):
+            path = root / (name + ".ko.xz")
+            path.write_bytes(lzma.compress(name.encode()))
+            module_index[name] = path
+
+        original_reader = hp_builder.read_module_info
+
+        def fixture_modinfo(module_bytes):
+            module_name = module_bytes.decode()
+            dependencies = {"dep": "", "core": "dep", "usb": "core"}
+            return ["depends=" + dependencies[module_name]]
+
+        hp_builder.read_module_info = fixture_modinfo
+        try:
+            selected, load_order = hp_builder.select_module_closure(
+                ["core"],
+                module_index,
+            )
+            check(load_order == ["dep", "core"])
+            selected, load_order = hp_builder.select_module_closure(
+                ["usb"],
+                module_index,
+                selected,
+                load_order,
+            )
+        finally:
+            hp_builder.read_module_info = original_reader
+
+        check(load_order == ["dep", "core", "usb"])
+        check(set(selected) == {"dep", "core", "usb"})
+        check(selected["dep"][0] == "dep.ko")
+
+
+verify_hp_diagnostic_module_closure()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
