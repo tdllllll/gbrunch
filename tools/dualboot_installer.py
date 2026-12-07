@@ -3,80 +3,322 @@
 Default operation is plan. Windows filesystems are never mounted or resized.
 Source is V7 external SSD; Google bytes are copied locally, never distributed.
 """
-import argparse,fcntl,hashlib,json,os,pathlib,re,stat,struct,subprocess,uuid,tempfile,shutil
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+import uuid
+
 from disk_layout import (
- capacity, gpt, gpt_payload, next_free_gpt_index, read_layout, require,
+    capacity,
+    gpt,
+    gpt_payload,
+    next_free_gpt_index,
+    read_layout,
+    require,
 )
 from googlebook_boot_menu import render as render_boot_menu
-MiB=1<<20;GiB=1<<30
-ESP='c12a7328-f81f-11d2-ba4b-00a0c93ec93b';BASIC='ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
-COMPAT_HASH='77cb6ec0e399a944a020b5d7d55d03dbd1bb5a2ba01012be91d315987ab69722'
-SOURCE_GUIDS={'GBRUNCH':'4ab7c001-7400-4bab-b412-43cbd52b9fb1','GBVENDOR':'4ab7c002-7400-4bab-b412-43cbd52b9fb1','GBLOG':'4ab7c003-7400-4bab-b412-43cbd52b9fb1'}
-EXPECTED={'userdata','KERN-A','super','KERN-B','ROOT-B','KERN-C','ROOT-C','OEM','ota_recovery_a','ota_recovery_b','EFI-SYSTEM','boot_a','boot_b','vbmeta_a','vbmeta_b','metadata','init_boot_a','init_boot_b','vendor_boot_a','vendor_boot_b','pvmfw_a','pvmfw_b','misc','RWFW-A','RWFW-B','recovery_a','recovery_b','desktop_security_persist','desktop_security_storage','frp_persist','GBRUNCH','GBVENDOR','GBLOG'}
-def sha_file(path,chunk_size=4*MiB,progress=None):
- path=pathlib.Path(path)
- total=path.stat().st_size
- hasher=hashlib.sha256()
- done=0
- with path.open('rb') as stream:
-  for block in iter(lambda:stream.read(chunk_size),b''):
-   hasher.update(block);done+=len(block)
-   if progress is not None:progress(done,total)
- require(done==total,'File changed or truncated while hashing: '+str(path))
- return hasher.hexdigest()
 
-def sha_range(path,offset,size):
- h=hashlib.sha256()
- with open(path,'rb',buffering=0) as f:
-  f.seek(offset)
-  while size:
-   b=f.read(min(size,4*MiB));require(bool(b),'Short read');h.update(b);size-=len(b)
- return h.hexdigest()
-def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-def identity(path,fixture=False):
- p=pathlib.Path(path).resolve();s=p.stat()
- if fixture:
-  require(stat.S_ISREG(s.st_mode),'Fixture mode accepts regular files only')
-  return dict(path=str(p),bytes=s.st_size,inode=s.st_ino,device=s.st_dev,serial='FILE-FIXTURE')
- require(stat.S_ISBLK(s.st_mode),'A whole physical block disk is required')
- if p.name.startswith('loop'):return standalone_loop_identity(p,s)
- if p.name.startswith('nbd'):
-  from toolbox_source import verify_nbd_identity
-  return verify_nbd_identity(p,s)
- sys=pathlib.Path('/sys/class/block')/p.name;require(sys.exists() and not (sys/'partition').exists(),'Whole disk required')
- require(not p.name.startswith(('loop','ram','dm-','md')),'Virtual/mapped disks are not installer targets')
- with open(p,'rb') as f:require(struct.unpack('I',fcntl.ioctl(f,0x1268,bytes(4)))[0]==512,'512-byte sectors required')
- devpath=str(sys.resolve());serial=''
- for f in [sys/'device/serial',sys/'serial',sys/'device/wwid']:
-  try:
-   if f.exists():serial=f.read_text().strip();break
-  except OSError:continue
- return dict(path=str(p),bytes=capacity(p),rdev=s.st_rdev,sysfs=devpath,serial=serial or 'NO-SERIAL',usb='/usb' in devpath)
-def standalone_loop_identity(path,st):
- """A loop source is allowed only for the verified RO payload on our USB."""
- sys=pathlib.Path('/sys/class/block')/path.name
- backing=(sys/'loop/backing_file').read_text().strip()
- require(backing=='/payload/source.raw','Unrecognized loop backing file')
- source=pathlib.Path(backing);ss=source.stat();require(stat.S_ISREG(ss.st_mode),'Payload must be a regular file')
- rows=[r.split() for r in pathlib.Path('/proc/self/mountinfo').read_text().splitlines()]
- row=next((r for r in rows if r[4]=='/payload'),None)
- require(row is not None and 'ro' in row[5].split(',') and row[row.index('-')+1]=='ext4','Payload filesystem must be read-only ext4')
- node=pathlib.Path('/sys/dev/block')/row[2];node=node.resolve();require((node/'partition').exists(),'Payload must be on a USB partition')
- parent=identity('/dev/'+node.parent.name);require(parent['usb'],'Payload must be on USB media')
- marker=json.loads(pathlib.Path('/run/standalone-source-verified.json').read_text())
- manifest=pathlib.Path('/payload/SOURCE-MANIFEST.json');mh=hashlib.sha256(manifest.read_bytes()).hexdigest();md=json.loads(manifest.read_text())
- require(marker==dict(path=backing,inode=ss.st_ino,device=ss.st_dev,bytes=ss.st_size,sha256=md['source_sha256'],manifest_sha256=mh),'Payload verification record changed')
- with open(path,'rb') as f:require(struct.unpack('I',fcntl.ioctl(f,0x125e,bytes(4)))[0]==1,'Source loop must be read-only')
- require(capacity(path)==ss.st_size,'Loop must expose the complete source image')
- return dict(path=str(path),bytes=ss.st_size,rdev=st.st_rdev,sysfs=str(sys.resolve()),serial='USB-IMAGE:'+parent['serial'],usb=True,payload_identity=marker,parent_usb=parent)
+
+MiB = 1 << 20
+GiB = 1 << 30
+
+ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+BASIC = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+COMPAT_HASH = "77cb6ec0e399a944a020b5d7d55d03dbd1bb5a2ba01012be91d315987ab69722"
+
+SOURCE_GUIDS = {
+    "GBRUNCH": "4ab7c001-7400-4bab-b412-43cbd52b9fb1",
+    "GBVENDOR": "4ab7c002-7400-4bab-b412-43cbd52b9fb1",
+    "GBLOG": "4ab7c003-7400-4bab-b412-43cbd52b9fb1",
+}
+EXPECTED = {
+    "userdata",
+    "KERN-A",
+    "super",
+    "KERN-B",
+    "ROOT-B",
+    "KERN-C",
+    "ROOT-C",
+    "OEM",
+    "ota_recovery_a",
+    "ota_recovery_b",
+    "EFI-SYSTEM",
+    "boot_a",
+    "boot_b",
+    "vbmeta_a",
+    "vbmeta_b",
+    "metadata",
+    "init_boot_a",
+    "init_boot_b",
+    "vendor_boot_a",
+    "vendor_boot_b",
+    "pvmfw_a",
+    "pvmfw_b",
+    "misc",
+    "RWFW-A",
+    "RWFW-B",
+    "recovery_a",
+    "recovery_b",
+    "desktop_security_persist",
+    "desktop_security_storage",
+    "frp_persist",
+    "GBRUNCH",
+    "GBVENDOR",
+    "GBLOG",
+}
+
+
+def sha_file(path, chunk_size=4 * MiB, progress=None):
+    path = pathlib.Path(path)
+    total_bytes = path.stat().st_size
+    hasher = hashlib.sha256()
+    bytes_read = 0
+
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(chunk_size), b""):
+            hasher.update(block)
+            bytes_read += len(block)
+            if progress is not None:
+                progress(bytes_read, total_bytes)
+
+    require(
+        bytes_read == total_bytes,
+        "File changed or truncated while hashing: " + str(path),
+    )
+    return hasher.hexdigest()
+
+
+def sha_range(path, offset, size):
+    hasher = hashlib.sha256()
+    with open(path, "rb", buffering=0) as stream:
+        stream.seek(offset)
+        remaining = size
+        while remaining:
+            block = stream.read(min(remaining, 4 * MiB))
+            require(bool(block), "Short read")
+            hasher.update(block)
+            remaining -= len(block)
+    return hasher.hexdigest()
+
+
+def digest(value):
+    serialized = json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def identity(path, fixture=False):
+    """Return stable device identity, rejecting anything outside policy."""
+    device_path = pathlib.Path(path).resolve()
+    device_stat = device_path.stat()
+
+    if fixture:
+        require(
+            stat.S_ISREG(device_stat.st_mode),
+            "Fixture mode accepts regular files only",
+        )
+        return dict(
+            path=str(device_path),
+            bytes=device_stat.st_size,
+            inode=device_stat.st_ino,
+            device=device_stat.st_dev,
+            serial="FILE-FIXTURE",
+        )
+
+    require(
+        stat.S_ISBLK(device_stat.st_mode),
+        "A whole physical block disk is required",
+    )
+    if device_path.name.startswith("loop"):
+        return standalone_loop_identity(device_path, device_stat)
+    if device_path.name.startswith("nbd"):
+        from toolbox_source import verify_nbd_identity
+
+        return verify_nbd_identity(device_path, device_stat)
+
+    sysfs_path = pathlib.Path("/sys/class/block") / device_path.name
+    require(
+        sysfs_path.exists() and not (sysfs_path / "partition").exists(),
+        "Whole disk required",
+    )
+    require(
+        not device_path.name.startswith(("loop", "ram", "dm-", "md")),
+        "Virtual/mapped disks are not installer targets",
+    )
+
+    with open(device_path, "rb") as stream:
+        sector_size = struct.unpack(
+            "I",
+            fcntl.ioctl(stream, 0x1268, bytes(4)),
+        )[0]
+    require(sector_size == 512, "512-byte sectors required")
+
+    sysfs_device = str(sysfs_path.resolve())
+    serial = ""
+    serial_paths = (
+        sysfs_path / "device/serial",
+        sysfs_path / "serial",
+        sysfs_path / "device/wwid",
+    )
+    for serial_path in serial_paths:
+        try:
+            if serial_path.exists():
+                serial = serial_path.read_text().strip()
+                break
+        except OSError:
+            continue
+
+    return dict(
+        path=str(device_path),
+        bytes=capacity(device_path),
+        rdev=device_stat.st_rdev,
+        sysfs=sysfs_device,
+        serial=serial or "NO-SERIAL",
+        usb="/usb" in sysfs_device,
+    )
+
+
+def standalone_loop_identity(path, device_stat):
+    """Allow only the verified read-only source image on our USB payload."""
+    sysfs_path = pathlib.Path("/sys/class/block") / path.name
+    backing_file = (sysfs_path / "loop/backing_file").read_text().strip()
+    require(
+        backing_file == "/payload/source.raw",
+        "Unrecognized loop backing file",
+    )
+
+    source_image = pathlib.Path(backing_file)
+    source_stat = source_image.stat()
+    require(
+        stat.S_ISREG(source_stat.st_mode),
+        "Payload must be a regular file",
+    )
+
+    mount_rows = [
+        line.split()
+        for line in pathlib.Path("/proc/self/mountinfo").read_text().splitlines()
+    ]
+    payload_mount = next(
+        (row for row in mount_rows if row[4] == "/payload"),
+        None,
+    )
+    require(
+        payload_mount is not None
+        and "ro" in payload_mount[5].split(",")
+        and payload_mount[payload_mount.index("-") + 1] == "ext4",
+        "Payload filesystem must be read-only ext4",
+    )
+
+    payload_device = pathlib.Path("/sys/dev/block") / payload_mount[2]
+    payload_device = payload_device.resolve()
+    require(
+        (payload_device / "partition").exists(),
+        "Payload must be on a USB partition",
+    )
+    parent_usb = identity("/dev/" + payload_device.parent.name)
+    require(parent_usb["usb"], "Payload must be on USB media")
+
+    verification_marker = json.loads(
+        pathlib.Path("/run/standalone-source-verified.json").read_text()
+    )
+    manifest_path = pathlib.Path("/payload/SOURCE-MANIFEST.json")
+    manifest_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    manifest = json.loads(manifest_path.read_text())
+    expected_marker = dict(
+        path=backing_file,
+        inode=source_stat.st_ino,
+        device=source_stat.st_dev,
+        bytes=source_stat.st_size,
+        sha256=manifest["source_sha256"],
+        manifest_sha256=manifest_hash,
+    )
+    require(
+        verification_marker == expected_marker,
+        "Payload verification record changed",
+    )
+
+    with open(path, "rb") as loop_stream:
+        read_only = struct.unpack(
+            "I",
+            fcntl.ioctl(loop_stream, 0x125E, bytes(4)),
+        )[0]
+    require(read_only == 1, "Source loop must be read-only")
+    require(
+        capacity(path) == source_stat.st_size,
+        "Loop must expose the complete source image",
+    )
+
+    return dict(
+        path=str(path),
+        bytes=source_stat.st_size,
+        rdev=device_stat.st_rdev,
+        sysfs=str(sysfs_path.resolve()),
+        serial="USB-IMAGE:" + parent_usb["serial"],
+        usb=True,
+        payload_identity=verification_marker,
+        parent_usb=parent_usb,
+    )
+
+
 def unmounted(path):
- name=pathlib.Path(path).resolve().name;sys=pathlib.Path('/sys/class/block')/name
- nodes=[sys,*[p for p in sys.glob(name+'*') if (p/'partition').exists()]]
- ids={p.joinpath('dev').read_text().strip() for p in nodes if (p/'dev').exists()}
- for line in pathlib.Path('/proc/self/mountinfo').read_text().splitlines():require(line.split()[2] not in ids,'Disk has mounted filesystems; refusing')
- for line in pathlib.Path('/proc/swaps').read_text().splitlines()[1:]:
-  p=pathlib.Path(line.split()[0]);require(not (p.exists() and stat.S_ISBLK(p.stat().st_mode) and f'{os.major(p.stat().st_rdev)}:{os.minor(p.stat().st_rdev)}' in ids),'Disk has active swap')
- for node in nodes:require(not any((node/'holders').glob('*')),'Disk has active mapped/RAID holders')
+    """Refuse disks with mounted partitions, active swap, or device-mapper users."""
+    device_name = pathlib.Path(path).resolve().name
+    sysfs_path = pathlib.Path("/sys/class/block") / device_name
+    partition_nodes = [
+        node
+        for node in sysfs_path.glob(device_name + "*")
+        if (node / "partition").exists()
+    ]
+    nodes = [sysfs_path, *partition_nodes]
+    device_ids = {
+        (node / "dev").read_text().strip()
+        for node in nodes
+        if (node / "dev").exists()
+    }
+
+    mountinfo = pathlib.Path("/proc/self/mountinfo").read_text().splitlines()
+    for line in mountinfo:
+        mounted_device_id = line.split()[2]
+        require(
+            mounted_device_id not in device_ids,
+            "Disk has mounted filesystems; refusing",
+        )
+
+    swap_entries = pathlib.Path("/proc/swaps").read_text().splitlines()[1:]
+    for entry in swap_entries:
+        swap_path = pathlib.Path(entry.split()[0])
+        is_active_block_swap = (
+            swap_path.exists()
+            and stat.S_ISBLK(swap_path.stat().st_mode)
+            and (
+                f"{os.major(swap_path.stat().st_rdev)}:"
+                f"{os.minor(swap_path.stat().st_rdev)}"
+            ) in device_ids
+        )
+        require(
+            not is_active_block_swap,
+            "Disk has active swap",
+        )
+
+    for node in nodes:
+        require(
+            not any((node / "holders").glob("*")),
+            "Disk has active mapped/RAID holders",
+        )
+
+
 def _unallocated_extents(target_layout):
     """Return MiB-aligned free extents inside the target GPT usable range."""
     first_lba, last_lba = struct.unpack_from("<QQ", target_layout["header"], 40)
