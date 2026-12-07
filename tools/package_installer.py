@@ -11,7 +11,7 @@ import tarfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 USB_SOURCE = [
-    "googlebook_boot_menu.py", "dualboot_installer.py", "installer_console.py",
+    "googlebook_boot_menu.py", "dualboot_installer.py", "disk_layout.py", "installer_console.py",
     "installer_init.sh", "build_installer_usb.py", "inspect_recovery.py",
     "prepare_native_android_gpu.py", "prepare_installer_fixtures.py",
     "test_installer_guest.py", "test_installer_vm.py", "test_installed_layout.py",
@@ -22,7 +22,7 @@ USB_SOURCE = [
 ]
 STANDALONE_SOURCE = [
     "googlebook_boot_menu.py", "assemble_native_android.py", "assemble_external_lab.py",
-    "prepare_recovery.py", "inspect_recovery.py", "dualboot_installer.py", "installer_console.py",
+    "prepare_recovery.py", "inspect_recovery.py", "dualboot_installer.py", "disk_layout.py", "installer_console.py",
     "installer_init.sh", "standalone_bootstrap.py", "prepare_standalone_guest.py",
     "build_installer_usb.py", "build_standalone_assets.py", "package_installer.py",
     "prepare_native_android_gpu.py", "test_standalone_usb.py",

@@ -2,6 +2,7 @@
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
 import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
 import dualboot_installer as m
+import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
 
@@ -74,6 +75,8 @@ def verify_shared_disk_helpers():
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
+check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
+check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.next_free_gpt_index(bytearray(128*128),128)==1)
 check(m.next_free_gpt_index(bytearray(128*128),128,reserved=(1,2))==3)
 try:
@@ -240,6 +243,7 @@ def verify_build_scripts_are_import_safe():
     import importlib.util
     import tempfile
     scripts = [
+        ROOT / "tools/disk_layout.py",
         ROOT / "tools/build_vendor_view.py",
         ROOT / "tools/prepare_cuttlefish.py",
         ROOT / "tools/stage_security.py",
@@ -259,7 +263,7 @@ def verify_build_scripts_are_import_safe():
         spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        entrypoint = "local_source" if path.name == "toolbox_source.py" else "main"
+        entrypoint = {"toolbox_source.py": "local_source", "disk_layout.py": "gpt"}.get(path.name, "main")
         check(callable(getattr(module, entrypoint, None)),
               f"{path.name} has no {entrypoint}()")
  
@@ -269,6 +273,7 @@ def verify_write_critical_files_do_not_use_assert():
     import ast
 
     critical = [
+        "tools/disk_layout.py",
         "tools/inspect_recovery.py",
         "tools/prepare_recovery.py",
         "tools/dualboot_installer.py",

@@ -12,6 +12,7 @@ COMMON_SOURCE = [
     "maintain_external_ssd_macos.py",
     "maintain_userdata_guest.py",
     "inspect_recovery.py",
+    "disk_layout.py",
     "build_userdata_vm.py",
     "prepare_native_android_gpu.py",
     "test_userdata_macos_wrapper.py",
