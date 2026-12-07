@@ -293,6 +293,10 @@ def verify_installer_apply_helpers():
                                 "source_name": "boot_a",
                                 "guid": "11111111-2222-4333-8444-555555555555",
                             },
+                            {
+                                "source_name": "GBLOG",
+                                "bytes": 1024 * 1024,
+                            },
                         ],
                     },
                     root,
