@@ -5,6 +5,7 @@ import dualboot_installer as m
 import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
+import assemble_native_android as native_builder
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -262,6 +263,43 @@ def verify_installer_apply_helpers():
 
 
 verify_installer_apply_helpers()
+
+
+def verify_native_builder_mbr_update():
+    original = bytearray(512)
+    original[450] = 0xEE
+    original[510:512] = b"\x55\xaa"
+    original_snapshot = bytes(original)
+
+    last_lba = 0x12345678
+    updated = native_builder._protective_mbr_with_disk_size(
+        original,
+        last_lba,
+    )
+    check(bytes(original) == original_snapshot)
+    check(updated[458:462] == last_lba.to_bytes(4, "little"))
+    check(updated[:458] == original[:458])
+    check(updated[462:] == original[462:])
+
+    saturated = native_builder._protective_mbr_with_disk_size(
+        original,
+        0x1_0000_0000,
+    )
+    check(
+        saturated[458:462] == (0xFFFFFFFF).to_bytes(4, "little")
+    )
+
+    invalid = bytearray(original)
+    invalid[450] = 0
+    try:
+        native_builder._protective_mbr_with_disk_size(invalid, last_lba)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid protective MBR was accepted")
+
+
+verify_native_builder_mbr_update()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
