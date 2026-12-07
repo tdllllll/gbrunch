@@ -733,6 +733,108 @@ def verify_standalone_usb_gpt_builder():
 verify_standalone_usb_gpt_builder()
 
 
+def verify_standalone_usb_write_transaction():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-standalone-usb-write-") as td:
+        root = pathlib.Path(td)
+        usb_image = root / "usb.raw"
+        installer_image = root / "installer.img"
+
+        small_specs = (
+            {
+                "name": "GBINSTALL_E",
+                "offset": 1 * m.MiB,
+                "bytes": 256 * 1024,
+                "type_guid": m.ESP,
+            },
+            {
+                "name": "GBINSTALL",
+                "offset": 2 * m.MiB,
+                "bytes": 128 * 1024,
+                "type_guid": m.BASIC,
+            },
+            {
+                "name": "GBPAYLOAD",
+                "offset": 3 * m.MiB,
+                "bytes": 512 * 1024,
+                "type_guid": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            },
+        )
+        original_specs = standalone_preparer.PARTITION_SPECS
+        original_usb = standalone_preparer.USB_DEVICE
+        original_vm_check = standalone_preparer.validate_preparation_vm
+        original_ioctl = standalone_preparer.fcntl.ioctl
+
+        standalone_preparer.PARTITION_SPECS = small_specs
+        standalone_preparer.USB_DEVICE = usb_image
+        standalone_preparer.validate_preparation_vm = lambda: None
+        standalone_preparer.fcntl.ioctl = lambda *args, **kwargs: 0
+        try:
+            usb_bytes = 4 * m.MiB
+            with usb_image.open("wb") as stream:
+                stream.truncate(usb_bytes)
+            with installer_image.open("wb") as stream:
+                stream.truncate(3 * m.MiB)
+                stream.seek(1 * m.MiB)
+                stream.write(b"E" * (256 * 1024))
+                stream.seek(2 * m.MiB)
+                stream.write(b"I" * (128 * 1024))
+
+            gpt = standalone_preparer.build_target_gpt(
+                usb_bytes,
+                small_specs,
+            )
+            standalone_preparer.write_installer_usb(gpt, installer_image)
+            standalone_preparer.verify_usb_gpt(gpt)
+
+            with usb_image.open("rb") as stream:
+                stream.seek(1 * m.MiB)
+                efi_bytes = stream.read(256 * 1024)
+                stream.seek(2 * m.MiB)
+                installer_bytes = stream.read(128 * 1024)
+            check(efi_bytes == b"E" * (256 * 1024))
+            check(installer_bytes == b"I" * (128 * 1024))
+
+            wrong_guid = {
+                **gpt,
+                "partitions": [
+                    dict(partition)
+                    for partition in gpt["partitions"]
+                ],
+            }
+            wrong_guid["partitions"][0]["guid"] = str(uuid.uuid4())
+            try:
+                standalone_preparer.verify_usb_gpt(wrong_guid)
+            except ValueError as exc:
+                check("guid" in str(exc).lower())
+            else:
+                raise AssertionError("USB GPT GUID mismatch was accepted")
+
+            before = usb_image.read_bytes()
+            short_image = root / "short-installer.img"
+            short_image.write_bytes(bytes(1024))
+            try:
+                standalone_preparer.write_installer_usb(
+                    gpt,
+                    short_image,
+                )
+            except ValueError as exc:
+                check("shorter than" in str(exc))
+            else:
+                raise AssertionError("Short installer image was accepted")
+            check(
+                usb_image.read_bytes() == before,
+                "USB was touched before installer-image preflight",
+            )
+        finally:
+            standalone_preparer.PARTITION_SPECS = original_specs
+            standalone_preparer.USB_DEVICE = original_usb
+            standalone_preparer.validate_preparation_vm = original_vm_check
+            standalone_preparer.fcntl.ioctl = original_ioctl
+
+
+verify_standalone_usb_write_transaction()
+
+
 def verify_installer_plan_policy_helpers():
     source_parts = []
     for name in sorted(m.EXPECTED):

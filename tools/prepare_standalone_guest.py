@@ -415,7 +415,7 @@ def verify_installer_partition_readback(target_stream, expected_hashes):
 
 
 def write_installer_usb(gpt, installer_image):
-    """Lock the marked USB, write backup-first GPT and verify copied installer images."""
+    """Copy and verify installer images, then publish backup-first GPT metadata."""
     installer_image = validate_installer_image(installer_image)
     validate_preparation_vm()
     require(
@@ -429,6 +429,20 @@ def write_installer_usb(gpt, installer_image):
             fcntl.LOCK_EX | fcntl.LOCK_NB,
         )
 
+        # Do not publish a partition table until both installer partitions
+        # have been copied and read back successfully.
+        expected_hashes = copy_installer_partitions(
+            installer_image,
+            target_stream,
+        )
+        os.fsync(target_stream.fileno())
+        verify_installer_partition_readback(
+            target_stream,
+            expected_hashes,
+        )
+
+        # Commit the backup GPT first, the primary copy second, and the
+        # protective MBR last so the kernel never sees an advertised partial layout.
         metadata_writes = (
             (
                 gpt["backup_table_lba"] * SECTOR_SIZE,
@@ -451,15 +465,7 @@ def write_installer_usb(gpt, installer_image):
         for offset, payload in metadata_writes:
             write_all_at(target_stream, offset, payload)
 
-        expected_hashes = copy_installer_partitions(
-            installer_image,
-            target_stream,
-        )
         os.fsync(target_stream.fileno())
-        verify_installer_partition_readback(
-            target_stream,
-            expected_hashes,
-        )
         fcntl.ioctl(target_stream.fileno(), 0x125F)
 
 
@@ -634,6 +640,7 @@ def main():
     gpt = build_target_gpt(usb_bytes)
     installer_image = WORK_DIR / "installer.img"
     write_installer_usb(gpt, installer_image)
+    verify_usb_gpt(gpt)
 
     create_payload_filesystem("/dev/vda3")
     try:
