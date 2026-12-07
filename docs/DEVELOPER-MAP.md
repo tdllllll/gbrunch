@@ -1,0 +1,106 @@
+# Developer map
+
+This page is the shortest route from a user-facing command to the code that
+actually performs the work. It describes the current structure, not a promise
+that every research path is fully reproducible on a clean host.
+
+## 1. Find the entrypoint
+
+| Task | Start here | What it coordinates |
+| --- | --- | --- |
+| Download and verify the official recovery | \`tools/prepare_recovery.py\` | Pinned lock file, ZIP verification, sparse extraction, raw-image verification |
+| Inspect GPT, boot images, liblp and initramfs | \`tools/inspect_recovery.py\` | Read-only recovery inspection; format primitives live in \`disk_layout.py\` |
+| Build a local recovery/vendor view | \`tools/assemble_native_android.py\` or \`tools/build_vendor_view.py\` | Selects the local source, build assets and output format |
+| Build a QEMU-only external lab view | \`tools/assemble_external_lab.py\` | Creates a disposable QCOW2 image; does not target physical disks |
+| Plan/apply an internal installation | \`tools/dualboot_installer.py\` or \`tools/installer_console.py\` | Device identity, partition plan, confirmation, bounded copies, readback and boot registration |
+| Update an existing external SSD | \`tools/update_external_ssd_macos.py --version N\` | Version-specific manifest and image selection, host identity guards and verified writes |
+| Initialize or deploy a Toolbox USB | \`toolkit/live/root/opt/gbrunch/storage.py\` / \`trial.py\` | USB-only workspace setup and trial deployment |
+| Maintain userdata | \`tools/maintain_external_ssd_macos.py\` | Host wrapper; \`tools/maintain_userdata_guest.py\` owns isolated guest operations |
+
+Do not start by reading the largest file. Start at the command, follow the
+function it calls, and then read the one lower-level module that owns that
+operation.
+
+## 2. Shared layers
+
+| Module | Owns | Must not own |
+| --- | --- | --- |
+| \`tools/disk_layout.py\` | GPT parsing, both-copy validation, layout snapshots, entry allocation and primary/backup GPT payload creation | Target-device selection, installer policy, user prompts or writing to a disk |
+| \`tools/dualboot_installer.py\` | Device identity, installation planning, source/target policy, bounded partition copying, readback and apply sequence | A second implementation of GPT parsing or GPT entry encoding |
+| \`tools/inspect_recovery.py\` | Android boot/vendor-boot, liblp, ramdisk compression and CPIO inspection | GPT parsing or installation policy |
+| \`tools/prepare_recovery.py\` | Pinned Recovery URL/ZIP/raw-image verification and shared Recovery resolution | Vendor assembly or disk installation |
+| \`tools/toolbox_source.py\` | Verifies the local source build and exposes it read-only to the Toolbox workflow | GPT binary encoding or installation UI |
+| \`tools/bootstrap.py\` | Restore pinned, redistributable host/build assets through named actions | Recovery-derived payloads or physical-disk writes |
+
+The intended dependency direction is:
+
+\`\`\`text
+CLI / desktop action
+        |
+        v
+workflow module
+        |
+        +------> disk_layout.py       (GPT format and geometry)
+        |
+        +------> inspect_recovery.py  (Android image formats)
+        |
+        +------> prepare_recovery.py  (pinned source acquisition)
+        |
+        v
+validated output / report
+\`\`\`
+
+The arrows are directional. A low-level module must not import an installer,
+a CLI, a Toolbox screen or a packaging script. In particular,
+\`inspect_recovery.py\` consumes \`disk_layout.py\`; it must never become the
+owner of GPT parsing again.
+
+## 3. Packaging is a dependency boundary
+
+A module that works in the repository can still fail after packaging if its
+imports are not shipped beside it. When adding an import, check all relevant
+source lists and runtime payloads:
+
+- \`tools/package_installer.py\`: USB and standalone source bundles.
+- \`tools/package_userdata.py\`: diagnostic and reset source bundles.
+- \`tools/build_userdata_vm.py\`: files copied into the isolated userdata initrd.
+- \`toolkit/build/build-in-container.sh\`: Python files copied into the live Toolbox.
+- \`tools/test_installer_block_guest.py\`: import-safe and helper-only checks.
+
+Tests that deliberately use the compatibility facade
+(\`import dualboot_installer\`) should say so. New production consumers should
+import a lower-level primitive from the module that owns it.
+
+## 4. Conventions for new code
+
+1. Importing a module defines functions and constants; it must not download,
+   build, extract, mount, prompt or write output. Put execution behind
+   \`main()\` or an explicitly called workflow function.
+2. Use one small \`main()\` to parse arguments, select a workflow and report its
+   result. Keep detailed format handling and safety checks in the module that
+   owns that format or operation.
+3. Use explicit validation exceptions for input, bounds, identity and readback
+   checks. Do not use \`assert\` for runtime safety; \`python -O\` removes it.
+4. Keep writes behind a plan or an explicit action. Validate the source,
+   destination, bounds and expected bytes immediately before writing, then
+   read back what was written.
+5. Before adding a helper, search for an existing owner. Add a module only when
+   it creates a real boundary with a clear name and a small public API.
+6. When an import changes, update release-bundle and VM/ISO source manifests
+   in the same change, then test the packaged path where practical.
+
+## 5. Tests
+
+The fast, hardware-independent checks run in GitHub Actions:
+
+\`\`\`sh
+python -m compileall -q .
+python tools/test_installer_block_guest.py --helpers-only
+python -O tools/test_installer_block_guest.py --helpers-only
+\`\`\`
+
+The helper suite exercises GPT geometries, primary/backup metadata, bounded
+copy/readback, Recovery extraction, sparse-super chunks, import safety and
+write-critical validation. QEMU integration, macOS raw-disk operations and
+physical HP boot/radio tests are separate evidence and must not be inferred
+from a passing helper run.

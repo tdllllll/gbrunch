@@ -93,6 +93,8 @@ Do not assume another HP configuration contains the same devices. See [the physi
 
 ## Build and source organization
 
+See [the developer map](docs/DEVELOPER-MAP.md) for entrypoints, shared module ownership, dependency direction and test commands.
+
 - [toolkit/](toolkit/): live desktop, storage setup, trial deployment, ISO build recipes and licenses.
 - [tools/](tools/): local recovery import, compatibility assembly, vendor/policy helpers, installers, diagnostics and research tests.
 - [patches/](patches/): experimental QEMU instruction support used during x86 research; not needed for normal HP bare-metal execution.
