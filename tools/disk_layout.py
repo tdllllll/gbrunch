@@ -34,6 +34,11 @@ def read_exact(stream, length, description):
     return data
 
 
+def u32(data, offset):
+    """Read one little-endian unsigned 32-bit field from a binary structure."""
+    return struct.unpack_from("<I", data, offset)[0]
+
+
 def capacity(path):
     """Return byte capacity for a regular image or a block device."""
     info = os.stat(path)
