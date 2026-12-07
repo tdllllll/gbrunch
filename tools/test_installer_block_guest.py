@@ -563,7 +563,7 @@ def verify_build_scripts_are_import_safe():
         spec = importlib.util.spec_from_file_location("gbrunch_import_probe", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        entrypoint = {"toolbox_source.py": "local_source", "disk_layout.py": "gpt"}.get(path.name, "main")
+        entrypoint = {"toolbox_source.py": "local_source", "disk_layout.py": "gpt", "prepare_native_android_gpu.py": "build"}.get(path.name, "main")
         check(callable(getattr(module, entrypoint, None)),
               f"{path.name} has no {entrypoint}()")
  
