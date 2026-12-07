@@ -11,6 +11,7 @@ import build_hp_diagnostics as hp_builder
 import build_installer_usb as installer_builder
 import update_external_ssd_macos as external_updater
 import build_compat_probe as compat_probe_builder
+import prepare_native_android_gpu as gpu_overlay_builder
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -653,6 +654,120 @@ def verify_shared_gpt_layout():
 
 verify_shared_gpt_layout()
 verify_compat_probe_gpt_extension()
+
+
+def verify_gpu_overlay_metadata_builders():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-gpu-overlay-") as td:
+        root = pathlib.Path(td)
+        stage = root / "stage"
+        (stage / "modules").mkdir(parents=True)
+        (stage / "firmware" / "i915").mkdir(parents=True)
+
+        dependency_data = b"core module"
+        gpu_data = b"gpu module"
+        firmware_data = b"gpu firmware"
+        (stage / "modules" / "core.ko").write_bytes(dependency_data)
+        (stage / "modules" / "xe.ko").write_bytes(gpu_data)
+        (stage / "firmware" / "i915" / "xe.bin").write_bytes(firmware_data)
+
+        modules = [
+            {
+                "name": "core",
+                "file": "core.ko",
+                "source": "core.ko",
+                "sha256": hashlib.sha256(dependency_data).hexdigest(),
+            },
+            {
+                "name": "xe",
+                "file": "xe.ko",
+                "source": "xe.ko",
+                "sha256": hashlib.sha256(gpu_data).hexdigest(),
+            },
+        ]
+        inventory = [
+            {"file": "core.ko", "modinfo": ["depends=", "alias=pci:core"]},
+            {"file": "xe.ko", "modinfo": ["depends=core", "alias=pci:xe"]},
+        ]
+        module_entries, dependencies, aliases = (
+            gpu_overlay_builder.collect_module_entries(
+                modules,
+                inventory,
+                stage,
+            )
+        )
+        check(module_entries["lib/modules/xe.ko"][1] == gpu_data)
+        check(
+            dependencies
+            == [
+                "/lib/modules/core.ko:",
+                "/lib/modules/xe.ko: /lib/modules/core.ko",
+            ]
+        )
+        check(
+            aliases
+            == [
+                "alias pci:core core",
+                "alias pci:xe xe",
+            ]
+        )
+
+        firmware_manifest = [
+            {
+                "name": "i915/xe.bin",
+                "sha256": hashlib.sha256(firmware_data).hexdigest(),
+            }
+        ]
+        firmware_entries = gpu_overlay_builder.collect_firmware_entries(
+            firmware_manifest,
+            stage,
+        )
+        check(
+            firmware_entries["lib/firmware/i915/xe.bin"][1]
+            == firmware_data
+        )
+
+        metadata_entries = gpu_overlay_builder.build_module_metadata_entries(
+            modules,
+            dependencies,
+            aliases,
+            b"fstab-content",
+        )
+        check(
+            metadata_entries["lib/modules/modules.load"][1]
+            == b"core.ko\nxe.ko\n"
+        )
+        check(
+            metadata_entries["lib/modules/modules.dep"][1]
+            == b"/lib/modules/core.ko:\n/lib/modules/xe.ko: /lib/modules/core.ko\n"
+        )
+        check(
+            metadata_entries[
+                "first_stage_ramdisk/fstab.android-desktop"
+            ][1]
+            == b"fstab-content"
+        )
+
+        overlay = gpu_overlay_builder.assemble_overlay(
+            {
+                **module_entries,
+                **firmware_entries,
+                **metadata_entries,
+            }
+        )
+        check(overlay.startswith(b"070701"))
+        check(b"TRAILER!!!" in overlay)
+
+        bad_manifest = [dict(firmware_manifest[0])]
+        bad_manifest[0]["sha256"] = "0" * 64
+        try:
+            gpu_overlay_builder.collect_firmware_entries(bad_manifest, stage)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Firmware hash mismatch was accepted")
+
+
+verify_gpu_overlay_metadata_builders()
 
 def verify_vendor_builder_uses_shared_gpt_writer():
     import importlib.util
