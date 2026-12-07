@@ -9,6 +9,8 @@ installer_apply.py. GPT binary formats are implemented in disk_layout.py.
 import argparse
 import json
 import pathlib
+import subprocess
+import tempfile
 
 from disk_layout import (
     capacity,
