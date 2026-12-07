@@ -34,7 +34,7 @@ def sparse_copy(source, destination):
             if not block:
                 break
 
-            if block.strip(b"\\0"):
+            if block.strip(b"\0"):
                 output_stream.seek(offset)
                 output_stream.write(block)
 
@@ -60,7 +60,7 @@ def expect_failure(operation, description):
     """Require an operation to reject a deliberately invalid fixture."""
     try:
         operation()
-    except (ValueError, RuntimeError, AssertionError, KeyboardInterrupt):
+    except (ValueError, RuntimeError, KeyboardInterrupt):
         return
 
     raise AssertionError("Expected rejection: " + description)
