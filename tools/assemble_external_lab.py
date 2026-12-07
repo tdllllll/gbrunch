@@ -205,16 +205,16 @@ def validate_build_environment(args, parser):
     output = args.output.absolute()
     assets = args.assets.resolve()
 
-    require(
-        not output.exists()
-        and not output.is_symlink()
-        and not str(output).startswith("/dev/"),
-        "Output must be a new regular file, never a device or existing path.",
-    )
-    require(
-        output.parent.is_dir(),
-        "Output directory must already exist.",
-    )
+    if (
+        output.exists()
+        or output.is_symlink()
+        or str(output).startswith("/dev/")
+    ):
+        parser.error(
+            "Output must be a new regular file, never a device or existing path."
+        )
+    if not output.parent.is_dir():
+        parser.error("Output directory must already exist.")
 
     for program in ("qemu-img", "qemu-io", "mcopy", "lz4"):
         if shutil.which(program) is None:
@@ -415,7 +415,6 @@ def select_efi_partition(partitions):
 def create_research_qcow2(
     recovery,
     layout,
-    partitions_by_name,
     efi_image,
     assets,
     workspace,
@@ -583,16 +582,9 @@ def build_research_image(args, parser):
             initrd_path,
             grub_config,
         )
-        efi_partition = select_efi_partition(layout["parts"])
-        require(
-            efi_image.stat().st_size <= efi_partition["bytes"],
-            "EFI template exceeds original EFI partition",
-        )
-
         view, gpt_update, _, _ = create_research_qcow2(
             recovery,
             layout,
-            partitions_by_name,
             efi_image,
             assets,
             workspace,

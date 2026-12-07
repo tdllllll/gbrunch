@@ -1298,6 +1298,43 @@ def verify_external_lab_partition_append():
 
 verify_external_lab_partition_append()
 
+
+def verify_external_lab_kernel_command_line():
+    import assemble_external_lab
+
+    vbmeta = bytearray(512)
+    partitions = {"boot_a": {"guid": "11111111-2222-4333-8444-555555555555"}}
+    command_line = assemble_external_lab.build_kernel_command_line(
+        partitions,
+        bytes(vbmeta),
+    )
+    check("androidboot.vbmeta.size=256" in command_line)
+    check(
+        "androidboot.boot_part_uuid=" + partitions["boot_a"]["guid"]
+        in command_line
+    )
+    check(
+        "androidboot.vbmeta.digest="
+        + hashlib.sha256(vbmeta[:256]).hexdigest()
+        in command_line
+    )
+
+    invalid_vbmeta = bytearray(256)
+    struct.pack_into(">Q", invalid_vbmeta, 12, 1024)
+    try:
+        assemble_external_lab.build_kernel_command_line(
+            partitions,
+            bytes(invalid_vbmeta),
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("vbmeta declared size beyond its partition was accepted")
+
+
+verify_external_lab_kernel_command_line()
+
+
 def verify_build_scripts_are_import_safe():
     import importlib.util
     import tempfile
