@@ -772,108 +772,111 @@ def prepare_payloads(plan, log, assets, source_layout=None):
     efi_partition = target_partitions["EFI-SYSTEM"]
 
     scratch = pathlib.Path(tempfile.mkdtemp(prefix="gbrunch-payload-"))
-    efi_image = scratch / "target-efi.fat"
-    with open(source_path, "rb") as source_stream, efi_image.open("wb") as output:
-        source_stream.seek(efi_partition["source_offset"])
-        output.write(source_stream.read(efi_partition["source_bytes"]))
+    try:
+        efi_image = scratch / "target-efi.fat"
+        with open(source_path, "rb") as source_stream, efi_image.open("wb") as output:
+            source_stream.seek(efi_partition["source_offset"])
+            output.write(source_stream.read(efi_partition["source_bytes"]))
 
-    if not plan["fixture"]:
-        kernel = subprocess.check_output(
-            ["mcopy", "-i", str(efi_image), "::/EFI/GBRUNCH/kernel", "-"],
-            stderr=subprocess.DEVNULL,
+        if not plan["fixture"]:
+            kernel = subprocess.check_output(
+                ["mcopy", "-i", str(efi_image), "::/EFI/GBRUNCH/kernel", "-"],
+                stderr=subprocess.DEVNULL,
+            )
+            require(
+                hashlib.sha256(kernel).hexdigest()
+                == "7816c5d5b3500093e597b7362ecab103d5a32141b100d3eb7a8b33221fce7f41",
+                "Source does not contain the tested Google kernel",
+            )
+
+        config = subprocess.check_output(
+            ["mcopy", "-i", str(efi_image), "::/EFI/GBRUNCH/grub.cfg", "-"],
+            stderr=None,
+        ).decode()
+        kernel_arguments = re.findall(
+            r"^\s*linux\s+/EFI/GBRUNCH/kernel\s+(.+)$",
+            config,
+            re.M,
         )
         require(
-            hashlib.sha256(kernel).hexdigest()
-            == "7816c5d5b3500093e597b7362ecab103d5a32141b100d3eb7a8b33221fce7f41",
-            "Source does not contain the tested Google kernel",
+            len(kernel_arguments) == 1,
+            "Source EFI must have one known Android kernel command line",
         )
 
-    config = subprocess.check_output(
-        ["mcopy", "-i", str(efi_image), "::/EFI/GBRUNCH/grub.cfg", "-"],
-        stderr=None,
-    ).decode()
-    kernel_arguments = re.findall(
-        r"^\s*linux\s+/EFI/GBRUNCH/kernel\s+(.+)$",
-        config,
-        re.M,
-    )
-    require(
-        len(kernel_arguments) == 1,
-        "Source EFI must have one known Android kernel command line",
-    )
+        command_line = kernel_arguments[0]
+        require(
+            "androidboot.init_rc=/oem/init.gbrunch.rc" in command_line,
+            "Not a GBRUNCH boot configuration",
+        )
 
-    command_line = kernel_arguments[0]
-    require(
-        "androidboot.init_rc=/oem/init.gbrunch.rc" in command_line,
-        "Not a GBRUNCH boot configuration",
-    )
+        if source_layout is None:
+            source_layout = read_layout(source_path)
+        source_boot_guid = next(
+            partition["guid"]
+            for partition in source_layout["parts"]
+            if partition["name"] == "boot_a"
+        )
+        target_boot_guid = target_partitions["boot_a"]["guid"]
+        old_argument = "androidboot.boot_part_uuid=" + source_boot_guid
+        new_argument = "androidboot.boot_part_uuid=" + target_boot_guid
+        require(
+            old_argument in command_line,
+            "Source boot UUID does not match source GPT",
+        )
+        command_line = command_line.replace(old_argument, new_argument)
 
-    if source_layout is None:
-        source_layout = read_layout(source_path)
-    source_boot_guid = next(
-        partition["guid"]
-        for partition in source_layout["parts"]
-        if partition["name"] == "boot_a"
-    )
-    target_boot_guid = target_partitions["boot_a"]["guid"]
-    old_argument = "androidboot.boot_part_uuid=" + source_boot_guid
-    new_argument = "androidboot.boot_part_uuid=" + target_boot_guid
-    require(
-        old_argument in command_line,
-        "Source boot UUID does not match source GPT",
-    )
-    command_line = command_line.replace(old_argument, new_argument)
+        loader = assets / "internal-BOOTX64.EFI"
+        require(loader.is_file(), "Internal GRUB loader asset missing")
 
-    loader = assets / "internal-BOOTX64.EFI"
-    require(loader.is_file(), "Internal GRUB loader asset missing")
+        # Use a dedicated FAT image; the Windows EFI System Partition is never written.
+        command(
+            log,
+            "efi-label",
+            "mlabel",
+            "-i",
+            efi_image,
+            "-N",
+            uuid.uuid4().hex[:8],
+            "::GBRUNCH_INT",
+        )
+        grub_config = log / "target-grub.cfg"
+        grub_config.write_text(render_boot_menu(command_line))
+        command(
+            log,
+            "efi-config",
+            "mcopy",
+            "-o",
+            "-i",
+            efi_image,
+            grub_config,
+            "::/EFI/GBRUNCH/grub.cfg",
+        )
+        command(
+            log,
+            "efi-loader",
+            "mcopy",
+            "-o",
+            "-i",
+            efi_image,
+            loader,
+            "::/EFI/BOOT/BOOTX64.EFI",
+        )
+        command(log, "efi-fsck", "fsck.fat", "-n", efi_image)
 
-    # Use a dedicated FAT image; the Windows EFI System Partition is never written.
-    command(
-        log,
-        "efi-label",
-        "mlabel",
-        "-i",
-        efi_image,
-        "-N",
-        uuid.uuid4().hex[:8],
-        "::GBRUNCH_INT",
-    )
-    grub_config = log / "target-grub.cfg"
-    grub_config.write_text(render_boot_menu(command_line))
-    command(
-        log,
-        "efi-config",
-        "mcopy",
-        "-o",
-        "-i",
-        efi_image,
-        grub_config,
-        "::/EFI/GBRUNCH/grub.cfg",
-    )
-    command(
-        log,
-        "efi-loader",
-        "mcopy",
-        "-o",
-        "-i",
-        efi_image,
-        loader,
-        "::/EFI/BOOT/BOOTX64.EFI",
-    )
-    command(log, "efi-fsck", "fsck.fat", "-n", efi_image)
+        log_image = scratch / "target-log.fat"
+        with log_image.open("wb") as output:
+            output.truncate(target_partitions["GBLOG"]["bytes"])
 
-    log_image = scratch / "target-log.fat"
-    with log_image.open("wb") as output:
-        output.truncate(target_partitions["GBLOG"]["bytes"])
+        format_args = ["mformat", "-i", log_image, "-v", "GBRUNCH_LOG"]
+        if target_partitions["GBLOG"]["bytes"] >= 64 * MiB:
+            format_args.append("-F")
+        command(log, "log-format", *format_args, "::")
 
-    format_args = ["mformat", "-i", log_image, "-v", "GBRUNCH_LOG"]
-    if target_partitions["GBLOG"]["bytes"] >= 64 * MiB:
-        format_args.append("-F")
-    command(log, "log-format", *format_args, "::")
+        return {"EFI-SYSTEM": efi_image, "GBLOG": log_image}
 
-    return {"EFI-SYSTEM": efi_image, "GBLOG": log_image}
-
-
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
 def _validate_apply_request(plan, log, confirmation, fixture):
     """Validate the reviewed plan and create a fresh, plan-bound log directory."""
     checksum_fields = dict(plan)
@@ -1115,6 +1118,16 @@ def _restore_original_gpt(target_path, target_layout, destination_fd):
     )
 
 
+def _cleanup_payloads(payloads):
+    """Remove the temporary workspace that owns prepared partition images."""
+    workspace_roots = {
+        pathlib.Path(path).parent
+        for path in payloads.values()
+    }
+    for workspace in workspace_roots:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
 def _write_and_commit_plan(
     plan,
     source_path,
@@ -1135,12 +1148,14 @@ def _write_and_commit_plan(
     )
     save(log, "status.json", state)
 
-    source_fd = os.open(source_path, os.O_RDONLY)
-    destination_fd = os.open(target_path, os.O_RDWR)
-    writer = Writer(destination_fd, plan)
+    source_fd = None
+    destination_fd = None
     transaction = {"gpt_started": False}
 
     try:
+        source_fd = os.open(source_path, os.O_RDONLY)
+        destination_fd = os.open(target_path, os.O_RDWR)
+        writer = Writer(destination_fd, plan)
         require(
             identity(source_path, fixture) == plan["source"]
             and identity(target_path, fixture) == plan["target"],
@@ -1215,9 +1230,15 @@ def _write_and_commit_plan(
         save(log, "status.json", state)
         raise
     finally:
-        os.close(source_fd)
-        os.close(destination_fd)
-        shutil.rmtree(next(iter(payloads.values())).parent)
+        try:
+            if destination_fd is not None:
+                os.close(destination_fd)
+        finally:
+            try:
+                if source_fd is not None:
+                    os.close(source_fd)
+            finally:
+                _cleanup_payloads(payloads)
 
 
 def _boot_order(output):

@@ -258,6 +258,73 @@ def verify_installer_apply_helpers():
         check(state["phase"] == "preparing boot files")
         check(json.loads((preparation_log / "status.json").read_text()) == state)
 
+    with tempfile.TemporaryDirectory(prefix="gbrunch-payload-cleanup-") as td:
+        root = pathlib.Path(td)
+        source_path = root / "source.raw"
+        source_path.write_bytes(b"source" * 128)
+        workspace = root / "prepared-workspace"
+        workspace.mkdir()
+        observed = {}
+        original_mkdtemp = m.tempfile.mkdtemp
+        original_check_output = m.subprocess.check_output
+
+        def make_workspace(**kwargs):
+            return str(workspace)
+
+        def fail_payload_command(*args, **kwargs):
+            raise RuntimeError("injected EFI preparation failure")
+
+        m.tempfile.mkdtemp = make_workspace
+        m.subprocess.check_output = fail_payload_command
+        try:
+            try:
+                m.prepare_payloads(
+                    {
+                        "source": {"path": str(source_path)},
+                        "fixture": True,
+                        "new_partitions": [
+                            {
+                                "source_name": "EFI-SYSTEM",
+                                "source_offset": 0,
+                                "source_bytes": 512,
+                                "bytes": 512,
+                            },
+                            {
+                                "source_name": "boot_a",
+                                "guid": "11111111-2222-4333-8444-555555555555",
+                            },
+                        ],
+                    },
+                    root,
+                    root,
+                    {
+                        "parts": [
+                            {
+                                "name": "boot_a",
+                                "guid": "11111111-2222-4333-8444-555555555555",
+                            }
+                        ],
+                    },
+                )
+            except RuntimeError as exc:
+                check("injected EFI preparation failure" in str(exc))
+            else:
+                raise AssertionError("EFI preparation failure was not propagated")
+        finally:
+            m.tempfile.mkdtemp = original_mkdtemp
+            m.subprocess.check_output = original_check_output
+        check(not workspace.exists(), "Failed EFI preparation leaked its workspace")
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-payload-cleanup-success-") as td:
+        workspace = pathlib.Path(td) / "images"
+        workspace.mkdir()
+        efi_image = workspace / "efi.fat"
+        log_image = workspace / "log.fat"
+        efi_image.write_bytes(b"efi")
+        log_image.write_bytes(b"log")
+        m._cleanup_payloads({"EFI-SYSTEM": efi_image, "GBLOG": log_image})
+        check(not workspace.exists(), "Prepared payload workspace was not removed")
+
     boot_output = (
         "BootCurrent: 0001\n"
         "Boot0001* Windows Boot Manager\n"
