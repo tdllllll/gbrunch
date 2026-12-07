@@ -472,6 +472,51 @@ def verify_external_ssd_target_validation():
 
 
 verify_external_ssd_target_validation()
+
+
+def verify_compat_probe_gpt_extension():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-compat-extension-") as td:
+        root = pathlib.Path(td)
+        base = root / "recovery.raw"
+        filesystem = root / "compat.ext4"
+        make_gpt_fixture(base, 128)
+        filesystem.write_bytes(b"C" * (1 << 20))
+
+        extension = compat_probe_builder.create_gpt_extension(base, filesystem)
+        check(extension["partition"]["name"] == "GBRUNCH")
+        check(extension["partition"]["offset"] == base.stat().st_size)
+        check(extension["partition"]["bytes"] == filesystem.stat().st_size)
+
+        updated_image = root / "recovery-view.raw"
+        shutil.copyfile(base, updated_image)
+        with updated_image.open("r+b") as image:
+            image.truncate(extension["disk_bytes"])
+            image.seek(0)
+            image.write(extension["mbr"])
+            image.seek(512)
+            image.write(extension["primary_header"])
+            image.seek(extension["table_lba"] * 512)
+            image.write(extension["table"])
+            image.seek(
+                (extension["last_lba"] - extension["table_sectors"]) * 512
+            )
+            image.write(extension["table"])
+            image.seek(extension["last_lba"] * 512)
+            image.write(extension["backup_header"])
+            image.seek(extension["partition"]["offset"])
+            image.write(filesystem.read_bytes())
+
+        updated_layout = disk.read_layout(updated_image)
+        check([part["name"] for part in updated_layout["parts"]] == ["GBRUNCH"])
+        check(updated_layout["parts"][0]["guid"] == extension["partition"]["guid"])
+        check(updated_layout["parts"][0]["bytes"] == filesystem.stat().st_size)
+        check(disk.read_layout(base)["parts"] == [])
+        with updated_image.open("rb") as image:
+            image.seek(extension["partition"]["offset"])
+            check(image.read(filesystem.stat().st_size) == filesystem.read_bytes())
+
+
+verify_compat_probe_gpt_extension()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
@@ -679,6 +724,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/build_hp_diagnostics.py",
         ROOT / "tools/build_installer_usb.py",
         ROOT / "tools/build_compat_probe.py",
+        ROOT / "tools/update_external_ssd_macos.py",
         ROOT / "tools/prepare_native_android_gpu.py",
         ROOT / "tools/toolbox_source.py",
         ROOT / "tools/update_external_ssd_macos.py",

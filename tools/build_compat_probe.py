@@ -187,7 +187,7 @@ service gbrunch.boot /oem/boot/bin/hw/android.hardware.boot-service.default
     class early_hal
     user root
     group root
-    seclabel u:r:hal_bootctl_default_exec:s0
+    seclabel u:r:hal_bootctl_default:s0
     interface aidl android.hardware.boot.IBootControl/default
 
 on fs
@@ -296,7 +296,7 @@ def prepare_fstab_and_manifests(stage, root):
     (stage / "security-manifest.xml").write_text(security_manifest)
 
 
-def create_compat_filesystem(stage, build_dir, root, local_tools, environment):
+def create_compat_filesystem(stage, build_dir, local_tools, environment):
     """Populate the 64MiB ext4 image and apply the required SELinux/inode labels."""
     filesystem = build_dir / "compat.ext4"
     with filesystem.open("wb") as image:
@@ -511,17 +511,13 @@ def create_qcow2_recovery_view(build_dir, qemu_tools, base_image, filesystem, up
     return view
 
 
-def write_manifest(build_dir, base_image, filesystem, view, imports, layout):
+def write_manifest(build_dir, filesystem, view, imports, layout, partition):
     manifest = {
         "status": (
             "VM-only experimental compatibility partition; not HP-ready"
         ),
         "base": "unchanged read-only official recovery",
-        "compat_partition_start": (
-            (view.stat().st_size - filesystem.stat().st_size)
-            if False
-            else None
-        ),
+        "compat_partition_start": partition["offset"],
         "compat_partition_bytes": filesystem.stat().st_size,
         "compat_sha256": hashlib.sha256(filesystem.read_bytes()).hexdigest(),
         "disk_view": str(view),
@@ -533,11 +529,8 @@ def write_manifest(build_dir, base_image, filesystem, view, imports, layout):
         ),
         "original_partition_count": len(layout["parts"]),
     }
-    manifest["compat_partition_start"] = (
-        json.loads((build_dir / "gpt-extension.json").read_text())["offset"]
-    )
     (build_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n"
+        json.dumps(manifest, indent=2) + "\\n"
     )
     print(
         json.dumps(
@@ -593,30 +586,14 @@ def main():
     patch_level = read_security_patch_level(ROOT)
     write_compat_init(stage, ROOT, imports, patch_level)
     prepare_fstab_and_manifests(stage, ROOT)
-    shutil.copyfile(ROOT / "tools/android_persistlogs.sh", stage / "gbrunch-logger.sh")
 
     filesystem = create_compat_filesystem(
         stage,
         build_dir,
-        ROOT,
         local_tools,
         environment,
     )
     extension = create_gpt_extension(base_image, filesystem)
-    (build_dir / "gpt-extension.json").write_text(
-        json.dumps(
-            {
-                "offset": extension["partition"]["offset"],
-                "bytes": extension["partition"]["bytes"],
-                "index": extension["partition"]["index"],
-                "guid": extension["partition"]["guid"],
-                "type_guid": extension["partition"]["type_guid"],
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-
     view = create_qcow2_recovery_view(
         build_dir,
         qemu_tools,
@@ -626,11 +603,11 @@ def main():
     )
     write_manifest(
         build_dir,
-        base_image,
         filesystem,
         view,
         import_records,
         extension["layout"],
+        extension["partition"],
     )
 
 
