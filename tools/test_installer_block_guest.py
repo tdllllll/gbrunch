@@ -994,7 +994,6 @@ def verify_disk_layer_dependency_direction():
     installer_imports=imported_modules("tools/dualboot_installer.py")
     plan_imports=imported_modules("tools/installer_plan.py")
     apply_imports=imported_modules("tools/installer_apply.py")
-    disk_imports=imported_modules("tools/disk_layout.py")
     check("disk_layout" in plan_imports,
           "Installer plan must use the shared GPT format layer")
     check("installer_plan" in apply_imports,
