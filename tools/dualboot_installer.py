@@ -518,7 +518,7 @@ def make_plan(source, target, userdata_gib=32, fixture=False):
     _validate_userdata_size(userdata_gib, fixture)
     source_layout = read_layout(source)
     target_layout = read_layout(target)
-    source_by_name = _inspect_source_profile(source, source_layout)
+    _inspect_source_profile(source, source_layout)
     windows_guids = _inspect_windows_target(target, target_layout)
 
     (
@@ -950,7 +950,7 @@ def _validate_apply_request(plan, log, confirmation, fixture):
 
 
 def _inspect_apply_disks(plan, source_path, target_path, fixture):
-    """Recheck device identity, GPT snapshots, and the tested source payload."""
+    """Recheck device identity, GPT, source profile and Windows volumes."""
     require(
         identity(source_path, fixture) == plan["source"]
         and identity(target_path, fixture) == plan["target"],
@@ -967,19 +967,15 @@ def _inspect_apply_disks(plan, source_path, target_path, fixture):
         and target_layout["hash"] == plan["target_gpt_sha256"],
         "GPT changed since inspection",
     )
-    validate_plan_layout(plan, source_layout, target_layout)
 
-    compatibility_offset = next(
-        partition["offset"]
-        for partition in source_layout["parts"]
-        if partition["name"] == "GBRUNCH"
-    )
+    _inspect_source_profile(source_path, source_layout)
+    windows_guids = _inspect_windows_target(target_path, target_layout)
     require(
-        sha_range(source_path, compatibility_offset, 64 * MiB) == COMPAT_HASH,
-        "Source V7 changed",
+        windows_guids == plan["windows_guids"],
+        "Windows partition identity changed since inspection",
     )
+    validate_plan_layout(plan, source_layout, target_layout)
     return source_layout, target_layout
-
 
 def _save_original_gpt_snapshot(log, target_layout):
     """Persist both original GPT copies before installation preparation."""

@@ -331,6 +331,151 @@ def verify_installer_plan_policy_helpers():
 verify_installer_plan_policy_helpers()
 
 
+def verify_installer_apply_rechecks_os_profile():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-apply-preflight-") as td:
+        root = pathlib.Path(td)
+        source_path = root / "source.raw"
+        target_path = root / "target.raw"
+        source_path.write_bytes(bytes(2 * m.MiB))
+        target_path.write_bytes(bytes(2 * m.MiB))
+
+        source_parts = []
+        for name in sorted(m.EXPECTED):
+            source_parts.append(
+                {
+                    "name": name,
+                    "guid": m.SOURCE_GUIDS.get(name, str(uuid.uuid4())),
+                    "offset": 0,
+                    "bytes": 1,
+                    "attributes": 0,
+                    "type_guid": m.BASIC,
+                }
+            )
+        compatibility = next(
+            part for part in source_parts if part["name"] == "GBRUNCH"
+        )
+        compatibility["bytes"] = 64 * m.MiB
+
+        windows_guid = str(uuid.uuid4())
+        target_parts = [
+            {
+                "name": "Windows-ESP",
+                "type_guid": m.ESP,
+                "guid": str(uuid.uuid4()),
+                "offset": 0,
+                "bytes": m.MiB,
+            },
+            {
+                "name": "Windows",
+                "type_guid": m.BASIC,
+                "guid": windows_guid,
+                "offset": m.MiB,
+                "bytes": m.MiB,
+            },
+        ]
+        with target_path.open("r+b") as stream:
+            stream.seek(m.MiB + 3)
+            stream.write(b"NTFS    ")
+
+        source_layout = {"hash": "source-gpt", "parts": source_parts}
+        target_layout = {"hash": "target-gpt", "parts": target_parts}
+        source_identity = {
+            "path": str(source_path),
+            "bytes": source_path.stat().st_size,
+            "inode": source_path.stat().st_ino,
+            "device": source_path.stat().st_dev,
+            "serial": "FILE-FIXTURE",
+        }
+        target_identity = {
+            "path": str(target_path),
+            "bytes": target_path.stat().st_size,
+            "inode": target_path.stat().st_ino,
+            "device": target_path.stat().st_dev,
+            "serial": "FILE-FIXTURE",
+        }
+        plan = {
+            "source": source_identity,
+            "target": target_identity,
+            "source_gpt_sha256": source_layout["hash"],
+            "target_gpt_sha256": target_layout["hash"],
+            "windows_guids": [windows_guid],
+        }
+
+        original_identity = m.identity
+        original_read_layout = m.read_layout
+        original_sha_range = m.sha_range
+        original_validate_plan_layout = m.validate_plan_layout
+        m.identity = lambda path, fixture: (
+            source_identity if str(path) == str(source_path) else target_identity
+        )
+        m.read_layout = lambda path: (
+            source_layout if str(path) == str(source_path) else target_layout
+        )
+        m.sha_range = lambda path, offset, size: m.COMPAT_HASH
+        m.validate_plan_layout = lambda *args: None
+        try:
+            result = m._inspect_apply_disks(
+                plan,
+                str(source_path),
+                str(target_path),
+                fixture=True,
+            )
+            check(result == (source_layout, target_layout))
+
+            compatibility["guid"] = str(uuid.uuid4())
+            try:
+                m._inspect_apply_disks(
+                    plan,
+                    str(source_path),
+                    str(target_path),
+                    fixture=True,
+                )
+            except ValueError as exc:
+                check("compatibility GUID" in str(exc))
+            else:
+                raise AssertionError("Apply accepted an unexpected source profile")
+            compatibility["guid"] = m.SOURCE_GUIDS["GBRUNCH"]
+
+            with target_path.open("r+b") as stream:
+                stream.seek(m.MiB + 3)
+                stream.write(b"-FVE-FS-")
+            try:
+                m._inspect_apply_disks(
+                    plan,
+                    str(source_path),
+                    str(target_path),
+                    fixture=True,
+                )
+            except ValueError as exc:
+                check("BitLocker" in str(exc))
+            else:
+                raise AssertionError("Apply accepted a newly BitLocker-protected target")
+
+            with target_path.open("r+b") as stream:
+                stream.seek(m.MiB + 3)
+                stream.write(b"NTFS    ")
+            plan["windows_guids"] = [str(uuid.uuid4())]
+            try:
+                m._inspect_apply_disks(
+                    plan,
+                    str(source_path),
+                    str(target_path),
+                    fixture=True,
+                )
+            except ValueError as exc:
+                check("Windows partition identity" in str(exc))
+            else:
+                raise AssertionError("Apply accepted a changed Windows partition identity")
+        finally:
+            m.identity = original_identity
+            m.read_layout = original_read_layout
+            m.sha_range = original_sha_range
+            m.validate_plan_layout = original_validate_plan_layout
+
+
+verify_installer_apply_rechecks_os_profile()
+
+
 def verify_installer_apply_helpers():
     with tempfile.TemporaryDirectory(prefix="gbrunch-apply-helper-") as td:
         root = pathlib.Path(td)
