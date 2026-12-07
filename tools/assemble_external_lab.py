@@ -505,7 +505,7 @@ def create_research_qcow2(
             view,
         )
 
-    return view, gpt_update, efi_partition, start
+    return view, gpt_update
 
 
 def write_output_image(view, output, image_format):
@@ -582,7 +582,7 @@ def build_research_image(args, parser):
             initrd_path,
             grub_config,
         )
-        view, gpt_update, _, _ = create_research_qcow2(
+        view, gpt_update = create_research_qcow2(
             recovery,
             layout,
             efi_image,
