@@ -26,6 +26,7 @@ MODULE_ROOT = ROOT / "tools/hp-kernel/usr/lib/modules"
 SOURCE_TOOLS = (
     "googlebook_boot_menu.py",
     "dualboot_installer.py",
+    "disk_layout.py",
     "inspect_recovery.py",
     "installer_console.py",
     "test_installer_guest.py",

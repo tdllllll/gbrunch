@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixture tests for the standalone USB writer and interactive installer console."""
 
+import ast
 import hashlib
 import json
 import pathlib
@@ -19,6 +20,42 @@ import prepare_standalone_usb_macos as macos_usb_preparer
 def check(condition, message="fixture assertion failed"):
     if not condition:
         raise AssertionError(message)
+
+
+def verify_installer_usb_source_bundle_closure():
+    import build_installer_usb as usb_builder
+
+    tools_root = pathlib.Path(__file__).resolve().parent
+    bundled = set(usb_builder.SOURCE_TOOLS)
+    for filename in usb_builder.SOURCE_TOOLS:
+        if not filename.endswith(".py"):
+            continue
+
+        source_path = tools_root / filename
+        tree = ast.parse(source_path.read_text(), filename=str(source_path))
+        imported_modules = set()
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(
+                    alias.name.split(".")[0]
+                    for alias in node.names
+                )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+
+        for module_name in imported_modules:
+            dependency_path = tools_root / (module_name + ".py")
+            if not dependency_path.is_file():
+                continue
+            dependency_name = dependency_path.name
+            check(
+                dependency_name in bundled,
+                f"{filename} imports {dependency_name}, but the USB initrd omits it",
+            )
+
+
+verify_installer_usb_source_bundle_closure()
 
 
 def verify_macos_standalone_usb_guards():
