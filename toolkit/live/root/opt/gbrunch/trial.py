@@ -2,8 +2,8 @@
 """Deploy the verified local build ONLY into the boot USB's reserved tail."""
 import pathlib,sys,subprocess,json,struct,uuid,os,fcntl,datetime,shutil,traceback
 sys.path.insert(0,'/opt/gbrunch/source')
-from dualboot_installer import require,identity,capacity,read_layout,digest,Writer,copy_partition,gpt_payload,prepare_payloads,command,write_all,validate_plan_layout
-from inspect_recovery import gpt
+from disk_layout import capacity,gpt,gpt_payload,read_layout,require
+from dualboot_installer import identity,digest,Writer,copy_partition,prepare_payloads,command,write_all,validate_plan_layout
 from toolbox_source import local_source
 M=1<<20;G=1<<30
 def layout(path):

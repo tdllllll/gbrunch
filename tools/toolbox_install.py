@@ -2,7 +2,8 @@
 """Install from the verified locally built view; retain the existing installer guards."""
 import pathlib,datetime,json,traceback,sys
 from toolbox_source import local_source
-from dualboot_installer import identity,read_layout,make_plan,apply_plan
+from dualboot_installer import identity,make_plan,apply_plan
+from disk_layout import read_layout
 def main():
  with local_source() as (source,w,parent):
   session=w/'logs'/('local-install-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));session.mkdir()

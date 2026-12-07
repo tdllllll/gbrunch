@@ -18,7 +18,7 @@ import subprocess
 import uuid
 import zlib
 
-from inspect_recovery import gpt
+from disk_layout import gpt, require
 
 DISK = pathlib.Path("/dev/vdb")
 WORK = pathlib.Path("/work")
@@ -31,11 +31,6 @@ EXTRA_GUIDS = {
 TARGET_BYTES = 64 << 30
 ORIGINAL_USERDATA = (14598275072, 4336885760)
 COPY_CHUNK = 4 << 20
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def write_all(stream, data, description):

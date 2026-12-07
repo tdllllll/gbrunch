@@ -2,8 +2,8 @@
 """Initialize ONLY unused space on the physical boot USB (64 GB or larger)."""
 import sys,pathlib,subprocess,json,struct,uuid,os,fcntl,traceback,shutil
 sys.path.insert(0,'/opt/gbrunch/source')
-from inspect_recovery import gpt
-from dualboot_installer import identity,capacity,require,read_layout,gpt_payload,digest
+from disk_layout import capacity,gpt,gpt_payload,read_layout,require
+from dualboot_installer import identity,digest
 G=1<<30;M=1<<20;MAGIC='GBRUNCH toolbox v0.3'
 def run(*a,**kw):return subprocess.run([str(x) for x in a],check=True,**kw)
 def parse(path):
