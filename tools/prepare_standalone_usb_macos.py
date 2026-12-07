@@ -60,7 +60,8 @@ def validate_usb_info(info, device_path):
         info.get("Writable") is True,
         info.get("DeviceBlockSize") == SECTOR_SIZE,
         info.get("DeviceNode") == device_path,
-        isinstance(info.get("TotalSize"), int)\n        and MIN_USB_BYTES <= info["TotalSize"] <= MAX_USB_BYTES,
+        isinstance(info.get("TotalSize"), int)
+        and MIN_USB_BYTES <= info["TotalSize"] <= MAX_USB_BYTES,
     )
     if not all(required_fields):
         raise ValueError(
