@@ -100,6 +100,35 @@ def verify_shared_disk_helpers():
 verify_shared_disk_helpers()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
+check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
+check(m.next_free_gpt_index is disk.next_free_gpt_index, "Installer GPT allocator facade differs from the shared allocator")
+
+def verify_disk_layer_dependency_direction():
+    import ast
+
+    def imported_modules(relative):
+        tree=ast.parse((ROOT/relative).read_text(),filename=relative)
+        result=set()
+        for node in ast.walk(tree):
+            if isinstance(node,ast.Import):
+                result.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node,ast.ImportFrom) and node.module:
+                result.add(node.module.split(".")[0])
+        return result
+
+    disk_imports=imported_modules("tools/disk_layout.py")
+    inspector_imports=imported_modules("tools/inspect_recovery.py")
+    installer_imports=imported_modules("tools/dualboot_installer.py")
+    check(not (disk_imports & {
+        "dualboot_installer","inspect_recovery","toolbox_source",
+        "assemble_native_android","assemble_external_lab","build_vendor_view",
+    }),"Low-level GPT layer depends on a workflow module")
+    check("dualboot_installer" not in inspector_imports,
+          "Recovery inspector must not import the installer")
+    check("inspect_recovery" not in installer_imports,
+          "Installer must not import the recovery inspector")
+
+verify_disk_layer_dependency_direction()
 check(m.next_free_gpt_index(bytearray(128*128),128)==1)
 check(m.next_free_gpt_index(bytearray(128*128),128,reserved=(1,2))==3)
 try:
