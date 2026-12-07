@@ -1081,7 +1081,6 @@ def apply_plan(plan, log, assets, confirmation, fixture=False, fault=None):
         plan,
         source_path,
         target_path,
-        source_layout,
         target_layout,
         payloads,
         log,
