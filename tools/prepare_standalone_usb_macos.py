@@ -60,7 +60,7 @@ def validate_usb_info(info, device_path):
         info.get("Writable") is True,
         info.get("DeviceBlockSize") == SECTOR_SIZE,
         info.get("DeviceNode") == device_path,
-        MIN_USB_BYTES <= info.get("TotalSize", 0) <= MAX_USB_BYTES,
+        isinstance(info.get("TotalSize"), int)\n        and MIN_USB_BYTES <= info["TotalSize"] <= MAX_USB_BYTES,
     )
     if not all(required_fields):
         raise ValueError(
@@ -224,10 +224,9 @@ def ensure_installer_image(work_dir, tool_dir=TOOL_DIR):
     image = pathlib.Path(work_dir) / "installer.img"
     if image.is_symlink():
         raise ValueError("Installer image must not be a symlink")
-    if not image.exists():
-        with gzip.open(root / "installer.img.gz", "rb") as compressed:
-            with image.open("xb") as output:
-                shutil.copyfileobj(compressed, output, 1 << 20)
+    with gzip.open(root / "installer.img.gz", "rb") as compressed:
+        with image.open("wb") as output:
+            shutil.copyfileobj(compressed, output, 1 << 20)
     if not image.is_file():
         raise ValueError("Installer image was not created as a regular file")
     return image
@@ -364,7 +363,7 @@ def verify_preparation_result(work_dir):
     return result
 
 
-def prepare_selected_usb(device_path, metadata, work_dir, source_image):
+def prepare_selected_usb(device_path, metadata, work_dir, source_image, work_image):
     """Confirm the exact disk identity, run the isolated VM and verify its result."""
     original_metadata = dict(metadata)
     print(
@@ -392,7 +391,6 @@ def prepare_selected_usb(device_path, metadata, work_dir, source_image):
 
     run("diskutil", "unmountDisk", device_path)
     raw_usb = raw_disk_path(device_path)
-    work_image = build_work_image(work_dir)
     command = build_preparation_vm_command(
         raw_usb,
         work_image,
@@ -452,6 +450,7 @@ def main(argv=None):
         metadata,
         work_dir,
         source_image,
+        work_image,
     )
 
 

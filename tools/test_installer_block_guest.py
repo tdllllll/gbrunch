@@ -286,6 +286,7 @@ def verify_macos_standalone_usb_guards():
         ("DeviceBlockSize", 4096),
         ("DeviceNode", "/dev/disk5"),
         ("TotalSize", 64 * m.GiB),
+        ("TotalSize", None),
     )
     for field, value in mutations:
         candidate = dict(valid)
