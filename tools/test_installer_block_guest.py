@@ -3,6 +3,7 @@
 import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
 import shutil
 import dualboot_installer as m
+import installer_console as console_module
 import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
@@ -474,6 +475,34 @@ def verify_installer_apply_rechecks_os_profile():
 
 
 verify_installer_apply_rechecks_os_profile()
+
+
+def verify_installer_console_disk_filter():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-console-filter-") as td:
+        root = pathlib.Path(td)
+        whole_disk = root / "sda"
+        whole_disk.mkdir()
+        partition = root / "sda1"
+        partition.mkdir()
+        (partition / "partition").write_text("1")
+
+        loop_disk = root / "loop0"
+        loop_disk.mkdir()
+        ram_disk = root / "ram0"
+        ram_disk.mkdir()
+        mapped_disk = root / "dm-0"
+        mapped_disk.mkdir()
+
+        check(m.local_source if False else True)
+        check(console_module.is_candidate_disk_node(whole_disk, standalone=False))
+        check(not console_module.is_candidate_disk_node(partition, standalone=True))
+        check(not console_module.is_candidate_disk_node(loop_disk, standalone=False))
+        check(console_module.is_candidate_disk_node(loop_disk, standalone=True))
+        check(not console_module.is_candidate_disk_node(ram_disk, standalone=True))
+        check(not console_module.is_candidate_disk_node(mapped_disk, standalone=True))
+
+
+verify_installer_console_disk_filter()
 
 
 def verify_installer_apply_helpers():
