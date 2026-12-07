@@ -180,6 +180,88 @@ def verify_installer_plan_allocation():
 
 
 verify_installer_plan_allocation()
+
+
+def verify_installer_apply_helpers():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-apply-helper-") as td:
+        root = pathlib.Path(td)
+        plan = {
+            "source": {"path": str(root / "source.raw")},
+            "target": {"path": str(root / "target.raw")},
+            "fixture": True,
+        }
+        plan["plan_sha256"] = m.digest(plan)
+
+        log = root / "confirmed-install"
+        source, target = m._validate_apply_request(
+            plan,
+            log,
+            "INSTALL " + plan["plan_sha256"][:12],
+            fixture=True,
+        )
+        check(source == plan["source"]["path"])
+        check(target == plan["target"]["path"])
+        check(log.is_dir())
+        check(json.loads((log / "plan.json").read_text()) == plan)
+
+        rejected_log = root / "rejected-install"
+        try:
+            m._validate_apply_request(
+                plan,
+                rejected_log,
+                "INSTALL wrong-confirmation",
+                fixture=True,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Mismatched installation confirmation was accepted")
+        check(not rejected_log.exists())
+
+        asset_directory = root / "custom-installer-assets"
+        preparation_log = root / "preparation"
+        preparation_log.mkdir()
+        observed = {}
+        original_prepare = m.prepare_payloads
+
+        def fake_prepare(plan_arg, log_arg, assets_arg, layout_arg):
+            observed["plan"] = plan_arg
+            observed["log"] = log_arg
+            observed["assets"] = assets_arg
+            observed["layout"] = layout_arg
+            return {"EFI-SYSTEM": root / "prepared-efi.fat"}
+
+        m.prepare_payloads = fake_prepare
+        source_layout = {"parts": []}
+        try:
+            payloads, state = m._prepare_apply_payloads(
+                plan,
+                preparation_log,
+                asset_directory,
+                source_layout,
+            )
+        finally:
+            m.prepare_payloads = original_prepare
+
+        check(observed["plan"] is plan)
+        check(observed["log"] == preparation_log)
+        check(observed["assets"] == asset_directory)
+        check(observed["layout"] is source_layout)
+        check(payloads["EFI-SYSTEM"] == root / "prepared-efi.fat")
+        check(state["phase"] == "preparing boot files")
+        check(json.loads((preparation_log / "status.json").read_text()) == state)
+
+    boot_output = (
+        "BootCurrent: 0001\\n"
+        "Boot0001* Windows Boot Manager\\n"
+        "Boot000A  GBRUNCH\\n"
+        "BootOrder: 0001,000A\\n"
+    )
+    check(m._boot_order(boot_output) == "0001,000A")
+    check(m._boot_entry_ids(boot_output) == {"0001", "000A"})
+
+
+verify_installer_apply_helpers()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
