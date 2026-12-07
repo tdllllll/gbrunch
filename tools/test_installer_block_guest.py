@@ -678,6 +678,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/build_hp_diagnostics.py",
         ROOT / "tools/build_installer_usb.py",
+        ROOT / "tools/build_compat_probe.py",
         ROOT / "tools/prepare_native_android_gpu.py",
         ROOT / "tools/toolbox_source.py",
         ROOT / "tools/update_external_ssd_macos.py",
