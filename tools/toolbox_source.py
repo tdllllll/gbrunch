@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verified local recovery QCOW2, exposed as a read-only NBD installer source."""
 import pathlib,subprocess,json,os,stat,time,contextlib
-from dualboot_installer import require,identity,capacity,read_layout,COMPAT_HASH,EXPECTED,SOURCE_GUIDS,sha_range,sha_file
+from dualboot_installer import identity,COMPAT_HASH,EXPECTED,SOURCE_GUIDS,sha_range,sha_file
+from disk_layout import capacity,read_layout,require
 from prepare_recovery import load_lock
 
 RECORD=pathlib.Path('/run/gbrunch/local-source-verified.json')

@@ -18,7 +18,7 @@ import subprocess
 import tarfile
 import zlib
 
-from dualboot_installer import gpt_payload, next_free_gpt_index
+from disk_layout import gpt_payload, next_free_gpt_index, require
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LOCAL_TOOLS = ROOT / "tools/local"
@@ -51,11 +51,6 @@ BASE_POLICY_RULES = (
     "init", "system_file", "file", "mounton",
     "init", "serial_device", "chr_file", "open,read,write,getattr,ioctl",
 )
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
 
 
 def run(environment, command, *args, image_fd=None, **kwargs):

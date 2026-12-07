@@ -6,7 +6,8 @@ vendor/ramdisk stay local. The default entry is HP/QEMU-gated; other hardware re
 """
 import argparse,gzip,hashlib,json,os,pathlib,shutil,stat,struct,subprocess,tempfile
 from inspect_recovery import decompress,align,u32
-from dualboot_installer import read_layout,gpt_payload,next_free_gpt_index,require,sha_file
+from disk_layout import gpt_payload, next_free_gpt_index, read_layout, require
+from dualboot_installer import sha_file
 from googlebook_boot_menu import render as render_boot_menu
 from prepare_recovery import resolve_recovery
 

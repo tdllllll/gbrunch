@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Only runs in a preparation VM: erase selected USB and store local recovery view."""
 import pathlib,subprocess,hashlib,json,struct,fcntl,os,uuid,zlib,traceback
-from dualboot_installer import capacity,require,read_layout,COMPAT_HASH,SOURCE_GUIDS
+from dualboot_installer import COMPAT_HASH,SOURCE_GUIDS
+from disk_layout import capacity,require,read_layout
 M=1<<20;G=1<<30;USB=pathlib.Path('/dev/vda');SRC=pathlib.Path('/dev/vdc');W=pathlib.Path('/work')
 def run(*args):return subprocess.run([str(a) for a in args],check=True)
 def main():

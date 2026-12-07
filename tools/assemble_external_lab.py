@@ -7,7 +7,8 @@ in the new image view. The original downloaded recovery is never written.
 """
 import argparse, gzip, hashlib, json, pathlib, shutil, struct, subprocess
 import tempfile
-from dualboot_installer import read_layout, gpt_payload, next_free_gpt_index, sha_file, require
+from disk_layout import gpt_payload, next_free_gpt_index, read_layout, require
+from dualboot_installer import sha_file
 from inspect_recovery import boot
 from prepare_recovery import resolve_recovery
 
