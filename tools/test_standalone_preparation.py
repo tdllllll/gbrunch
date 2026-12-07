@@ -10,6 +10,7 @@ import uuid
 import zlib
 
 import dualboot_installer as m
+import disk_layout as disk
 import installer_console as console_module
 import prepare_standalone_guest as standalone_preparer
 import prepare_standalone_usb_macos as macos_usb_preparer

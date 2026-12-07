@@ -16,7 +16,8 @@ USB_SOURCE = [
     "prepare_native_android_gpu.py", "prepare_installer_fixtures.py",
     "test_installer_guest.py", "test_installer_vm.py", "test_installed_layout.py",
     "test_installer_uefi.py", "test_installer_usb_boot.py", "test_installer_block.py",
-    "test_installer_block_guest.py", "package_installer.py", "build_local_tool_vm.py",
+    "test_installer_block_guest.py", "test_asset_builders.py",
+    "test_standalone_preparation.py", "package_installer.py", "build_local_tool_vm.py",
     "build_userdata_vm.py", "maintain_userdata_guest.py", "native_vendor_in_vm.py",
     "extend_vendor_policy.c",
 ]

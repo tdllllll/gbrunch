@@ -3,18 +3,14 @@
 import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
 import shutil
 import dualboot_installer as m
-import installer_console as console_module
 import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
-import prepare_standalone_guest as standalone_preparer
-import prepare_standalone_usb_macos as macos_usb_preparer
 import assemble_native_android as native_builder
 import build_hp_diagnostics as hp_builder
 import build_installer_usb as installer_builder
 import update_external_ssd_macos as external_updater
 import build_compat_probe as compat_probe_builder
-import prepare_native_android_gpu as gpu_overlay_builder
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
