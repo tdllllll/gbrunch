@@ -7,6 +7,7 @@ import installer_console as console_module
 import disk_layout as disk
 import inspect_recovery
 import prepare_recovery
+import prepare_standalone_guest as standalone_preparer
 import assemble_native_android as native_builder
 import build_hp_diagnostics as hp_builder
 import build_installer_usb as installer_builder
@@ -257,6 +258,72 @@ def verify_installer_plan_allocation():
 
 
 verify_installer_plan_allocation()
+
+
+def verify_standalone_usb_gpt_builder():
+    usb_bytes = 32 * m.GiB
+    gpt = standalone_preparer.build_target_gpt(usb_bytes)
+    check(len(gpt["partitions"]) == 3)
+    check(gpt["sectors"] == usb_bytes // 512)
+    check(
+        [partition["name"] for partition in gpt["partitions"]]
+        == ["GBINSTALL_E", "GBINSTALL", "GBPAYLOAD"]
+    )
+    check(gpt["mbr"][510:512] == b"\x55\xaa")
+    check(gpt["mbr"][450] == 0xEE)
+    check(
+        struct.unpack_from("<I", gpt["mbr"], 458)[0]
+        == gpt["sectors"] - 1
+    )
+
+    primary = bytearray(gpt["primary_header"][:92])
+    stored_primary_crc = struct.unpack_from("<I", primary, 16)[0]
+    primary[16:20] = bytes(4)
+    check(zlib.crc32(primary) == stored_primary_crc)
+    check(
+        zlib.crc32(gpt["table"])
+        == struct.unpack_from("<I", gpt["primary_header"], 88)[0]
+    )
+
+    backup = bytearray(gpt["backup_header"][:92])
+    stored_backup_crc = struct.unpack_from("<I", backup, 16)[0]
+    backup[16:20] = bytes(4)
+    check(zlib.crc32(backup) == stored_backup_crc)
+
+    with tempfile.TemporaryDirectory(prefix="gbrunch-standalone-gpt-") as td:
+        image = pathlib.Path(td) / "usb.raw"
+        image.touch()
+        with image.open("r+b") as stream:
+            stream.truncate(usb_bytes)
+            writes = (
+                (0, gpt["mbr"]),
+                (512, gpt["primary_header"]),
+                (1024, gpt["table"]),
+                (gpt["backup_table_lba"] * 512, gpt["table"]),
+                ((gpt["sectors"] - 1) * 512, gpt["backup_header"]),
+            )
+            for offset, payload in writes:
+                standalone_preparer.write_all_at(stream, offset, payload)
+        layout = disk.read_layout(image)
+        check(
+            [partition["name"] for partition in layout["parts"]]
+            == ["GBINSTALL_E", "GBINSTALL", "GBPAYLOAD"]
+        )
+        check(
+            [partition["guid"] for partition in layout["parts"]]
+            == [partition["guid"] for partition in gpt["partitions"]]
+        )
+
+    for invalid_size in (28 * m.GiB, usb_bytes + 1):
+        try:
+            standalone_preparer.build_target_gpt(invalid_size)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid USB geometry was accepted")
+
+
+verify_standalone_usb_gpt_builder()
 
 
 def verify_installer_plan_policy_helpers():
@@ -1344,6 +1411,7 @@ def verify_build_scripts_are_import_safe():
         ROOT / "tools/prepare_cuttlefish.py",
         ROOT / "tools/stage_security.py",
         ROOT / "tools/prepare_recovery.py",
+        ROOT / "tools/prepare_standalone_guest.py",
         ROOT / "tools/assemble_external_lab.py",
         ROOT / "tools/assemble_native_android.py",
         ROOT / "tools/build_hp_diagnostics.py",
