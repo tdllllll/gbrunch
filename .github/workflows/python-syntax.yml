@@ -22,6 +22,7 @@ jobs:
       - name: Compile all Python sources
         run: python -m compileall -q .
       # Test domains run independently in normal and optimized Python modes.
+      # Keep the format, asset and device-preparation test domains independently runnable.
       - name: Run disk, Recovery and installer fixtures
         run: python tools/test_installer_block_guest.py --helpers-only
       - name: Run asset-builder fixtures
