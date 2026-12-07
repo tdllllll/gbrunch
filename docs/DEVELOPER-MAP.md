@@ -96,6 +96,7 @@ imports are not shipped beside it. When adding an import, check all relevant
 source lists and runtime payloads:
 
 - `tools/package_installer.py`: USB and standalone source bundles.
+- `tools/build_installer_usb.py`: `SOURCE_TOOLS` copied into the installer initrd; keep its local Python import closure complete.
 - `tools/package_userdata.py`: diagnostic and reset source bundles.
 - `tools/build_userdata_vm.py`: files copied into the isolated userdata initrd.
 - `toolkit/build/build-in-container.sh`: Python files copied into the live Toolbox.
@@ -125,16 +126,21 @@ import a lower-level primitive from the module that owns it.
 
 ## 5. Tests
 
-The fast, hardware-independent checks run in GitHub Actions:
+The fast, hardware-independent checks run in GitHub Actions. The block-guest file is the suite runner; asset packaging and standalone USB/Console fixtures live in separate modules so each area can also be run in isolation:
 
 ```sh
 python -m compileall -q .
 python tools/test_installer_block_guest.py --helpers-only
+python tools/test_asset_builders.py
+python tools/test_standalone_preparation.py
 python -O tools/test_installer_block_guest.py --helpers-only
 ```
 
-The helper suite exercises GPT geometries, primary/backup metadata, bounded
+The helper runner exercises GPT geometries, primary/backup metadata, bounded
 copy/readback, Recovery extraction, sparse-super chunks, import safety and
-write-critical validation. QEMU integration, macOS raw-disk operations and
+write-critical validation. `test_asset_builders.py` covers native, standalone
+and external-lab packaging; `test_standalone_preparation.py` covers USB writer,
+source-image verification, macOS disk selection and installer source-bundle
+closure. QEMU integration, macOS raw-disk operations and
 physical HP boot/radio tests are separate evidence and must not be inferred
 from a passing helper run.
