@@ -260,6 +260,117 @@ def verify_installer_plan_allocation():
 verify_installer_plan_allocation()
 
 
+def verify_standalone_source_and_installer_payload_guards():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-standalone-source-hash-") as td:
+        root = pathlib.Path(td)
+        source = root / "source.raw"
+        with source.open("wb") as stream:
+            stream.truncate(64 * m.MiB)
+
+        original_compat_hash = standalone_preparer.COMPAT_HASH
+        expected_hash = hashlib.sha256(bytes(64 * m.MiB)).hexdigest()
+        standalone_preparer.COMPAT_HASH = expected_hash
+        source_layout = {
+            "parts": [
+                {
+                    "name": "GBRUNCH",
+                    "offset": 0,
+                    "bytes": 64 * m.MiB,
+                }
+            ]
+        }
+        try:
+            check(
+                standalone_preparer.verify_source_compatibility_image(
+                    source_layout,
+                    source,
+                ) == expected_hash
+            )
+            standalone_preparer.COMPAT_HASH = "0" * 64
+            try:
+                standalone_preparer.verify_source_compatibility_image(
+                    source_layout,
+                    source,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Unverified V7 compatibility bytes were accepted")
+
+            standalone_preparer.COMPAT_HASH = expected_hash
+            try:
+                standalone_preparer.verify_source_compatibility_image(
+                    {"parts": []},
+                    source,
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Missing compatibility partition was accepted")
+        finally:
+            standalone_preparer.COMPAT_HASH = original_compat_hash
+
+        original_specs = standalone_preparer.PARTITION_SPECS
+        standalone_preparer.PARTITION_SPECS = (
+            {
+                "name": "GBINSTALL_E",
+                "offset": 1 * m.MiB,
+                "bytes": 256 * 1024,
+                "type_guid": m.ESP,
+            },
+            {
+                "name": "GBINSTALL",
+                "offset": 2 * m.MiB,
+                "bytes": 128 * 1024,
+                "type_guid": m.BASIC,
+            },
+            original_specs[2],
+        )
+        try:
+            image = root / "installer.img"
+            with image.open("wb") as stream:
+                stream.truncate(3 * m.MiB)
+            target = root / "usb.raw"
+            with target.open("wb") as stream:
+                stream.truncate(4 * m.MiB)
+
+            with target.open("r+b", buffering=0) as target_stream:
+                expected_hashes = standalone_preparer.copy_installer_partitions(
+                    image,
+                    target_stream,
+                )
+                standalone_preparer.verify_installer_partition_readback(
+                    target_stream,
+                    expected_hashes,
+                )
+
+                target_stream.seek(1 * m.MiB + 32)
+                target_stream.write(b"corruption")
+                try:
+                    standalone_preparer.verify_installer_partition_readback(
+                        target_stream,
+                        expected_hashes,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Corrupted installer partition was accepted")
+
+            short_image = root / "short-installer.img"
+            short_image.write_bytes(bytes(1024))
+            try:
+                standalone_preparer.validate_installer_image(short_image)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Truncated installer image was accepted")
+        finally:
+            standalone_preparer.PARTITION_SPECS = original_specs
+
+
+verify_standalone_source_and_installer_payload_guards()
+
+
 def verify_standalone_usb_gpt_builder():
     usb_bytes = 32 * m.GiB
     gpt = standalone_preparer.build_target_gpt(usb_bytes)

@@ -78,6 +78,47 @@ def validate_preparation_vm():
     )
 
 
+def hash_source_range(path, offset, byte_count):
+    """Hash an exact source-disk range, rejecting a short read."""
+    hasher = hashlib.sha256()
+    with pathlib.Path(path).open("rb", buffering=0) as stream:
+        stream.seek(offset)
+        remaining = byte_count
+        while remaining:
+            block = stream.read(min(4 * MIB, remaining))
+            require(bool(block), "Source partition short read")
+            hasher.update(block)
+            remaining -= len(block)
+    return hasher.hexdigest()
+
+
+def verify_source_compatibility_image(source_layout, source_path=SOURCE_DEVICE):
+    """Verify the exact tested 64 MiB V7 compatibility image before copying."""
+    compatibility = next(
+        (
+            partition
+            for partition in source_layout["parts"]
+            if partition["name"] == "GBRUNCH"
+        ),
+        None,
+    )
+    require(
+        compatibility is not None
+        and compatibility["bytes"] == 64 * MIB,
+        "Source compatibility partition is missing or has the wrong size",
+    )
+    actual_hash = hash_source_range(
+        source_path,
+        compatibility["offset"],
+        compatibility["bytes"],
+    )
+    require(
+        actual_hash == COMPAT_HASH,
+        "Source compatibility image does not match the tested V7 payload",
+    )
+    return actual_hash
+
+
 def load_and_validate_request():
     """Check requested USB geometry and confirm the source is the verified read-only SSD."""
     request = json.loads((WORK_DIR / "prepare-request.json").read_text())
@@ -116,6 +157,7 @@ def load_and_validate_request():
         ),
         "Wrong source GPT",
     )
+    verify_source_compatibility_image(source_layout, SOURCE_DEVICE)
     return request, usb_bytes, source_bytes
 
 
@@ -294,22 +336,35 @@ def write_all_at(stream, offset, payload):
         remaining = remaining[written:]
 
 
-def copy_installer_partitions(installer_image, target_stream):
-    """Copy the two fixed installer images from their matching raw-image offsets."""
+def validate_installer_image(installer_image):
+    """Reject a missing or truncated installer image before touching the USB."""
+    image = pathlib.Path(installer_image)
+    require(
+        image.is_file() and not image.is_symlink(),
+        "Installer image must be a regular, non-symlink file",
+    )
     required_size = max(
         spec["offset"] + spec["bytes"]
         for spec in PARTITION_SPECS[:2]
     )
     require(
-        installer_image.stat().st_size >= required_size,
+        image.stat().st_size >= required_size,
         "Installer image is shorter than the fixed installer partitions",
     )
+    return image
+
+
+def copy_installer_partitions(installer_image, target_stream):
+    """Copy both fixed installer images and return their expected SHA-256 hashes."""
+    installer_image = validate_installer_image(installer_image)
+    partition_hashes = {}
 
     with installer_image.open("rb") as source_stream:
         for spec in PARTITION_SPECS[:2]:
             source_stream.seek(spec["offset"])
             target_stream.seek(spec["offset"])
             remaining = spec["bytes"]
+            hasher = hashlib.sha256()
 
             while remaining:
                 block_size = min(4 * MIB, remaining)
@@ -318,6 +373,7 @@ def copy_installer_partitions(installer_image, target_stream):
                     len(block) == block_size,
                     "Short read from installer image: " + spec["name"],
                 )
+                hasher.update(block)
                 write_all_at(
                     target_stream,
                     target_stream.tell(),
@@ -325,9 +381,48 @@ def copy_installer_partitions(installer_image, target_stream):
                 )
                 remaining -= len(block)
 
+            partition_hashes[spec["name"]] = hasher.hexdigest()
+
+    return partition_hashes
+
+
+def hash_stream_range(stream, offset, byte_count):
+    """Hash an exact range from an already-open target device."""
+    hasher = hashlib.sha256()
+    stream.seek(offset)
+    remaining = byte_count
+    while remaining:
+        block = stream.read(min(4 * MIB, remaining))
+        require(bool(block), "Installer USB readback was truncated")
+        hasher.update(block)
+        remaining -= len(block)
+    return hasher.hexdigest()
+
+
+def verify_installer_partition_readback(target_stream, expected_hashes):
+    """Verify the complete contents of each copied installer partition."""
+    for spec in PARTITION_SPECS[:2]:
+        expected_hash = expected_hashes[spec["name"]]
+        actual_hash = hash_stream_range(
+            target_stream,
+            spec["offset"],
+            spec["bytes"],
+        )
+        require(
+            actual_hash == expected_hash,
+            "Installer partition readback mismatch: " + spec["name"],
+        )
+
 
 def write_installer_usb(gpt, installer_image):
-    """Lock the marked USB, write both GPT copies, copy installer partitions and flush."""
+    """Lock the marked USB, write backup-first GPT and verify copied installer images."""
+    installer_image = validate_installer_image(installer_image)
+    validate_preparation_vm()
+    require(
+        capacity(USB_DEVICE) == gpt["sectors"] * SECTOR_SIZE,
+        "USB capacity changed after GPT planning",
+    )
+
     with USB_DEVICE.open("r+b", buffering=0) as target_stream:
         fcntl.flock(
             target_stream.fileno(),
@@ -335,17 +430,36 @@ def write_installer_usb(gpt, installer_image):
         )
 
         metadata_writes = (
+            (
+                gpt["backup_table_lba"] * SECTOR_SIZE,
+                gpt["table"],
+            ),
+            (
+                (gpt["sectors"] - 1) * SECTOR_SIZE,
+                gpt["backup_header"],
+            ),
+            (
+                2 * SECTOR_SIZE,
+                gpt["table"],
+            ),
+            (
+                SECTOR_SIZE,
+                gpt["primary_header"],
+            ),
             (0, gpt["mbr"]),
-            (SECTOR_SIZE, gpt["primary_header"]),
-            (2 * SECTOR_SIZE, gpt["table"]),
-            (gpt["backup_table_lba"] * SECTOR_SIZE, gpt["table"]),
-            ((gpt["sectors"] - 1) * SECTOR_SIZE, gpt["backup_header"]),
         )
         for offset, payload in metadata_writes:
             write_all_at(target_stream, offset, payload)
 
-        copy_installer_partitions(installer_image, target_stream)
+        expected_hashes = copy_installer_partitions(
+            installer_image,
+            target_stream,
+        )
         os.fsync(target_stream.fileno())
+        verify_installer_partition_readback(
+            target_stream,
+            expected_hashes,
+        )
         fcntl.ioctl(target_stream.fileno(), 0x125F)
 
 
@@ -499,7 +613,14 @@ def verify_usb_gpt(expected_gpt):
 
     for name, expected in expected_by_name.items():
         actual = actual_by_name[name]
-        for field in ("index", "type_guid", "offset", "bytes", "attributes"):
+        for field in (
+            "index",
+            "type_guid",
+            "guid",
+            "offset",
+            "bytes",
+            "attributes",
+        ):
             require(
                 actual[field] == expected[field],
                 f"USB GPT readback mismatch for {name}: {field}",
