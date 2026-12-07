@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Text interface for one reviewed install; never automatically chooses a target."""
 import pathlib,json,datetime,subprocess,traceback,sys,os
-from dualboot_installer import identity,read_layout,SOURCE_GUIDS,make_plan,apply_plan
+from dualboot_installer import identity,SOURCE_GUIDS,make_plan,apply_plan
+from disk_layout import read_layout
 
 def main():
  session=pathlib.Path('/logs')/('install-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S'));session.mkdir()

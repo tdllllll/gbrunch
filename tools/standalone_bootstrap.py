@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify locally built USB payload, mount read-only, expose only a read-only loop."""
 import pathlib,json,subprocess,os,stat
-from dualboot_installer import identity,require,COMPAT_HASH,sha_file
+from dualboot_installer import identity,COMPAT_HASH,sha_file
+from disk_layout import require
 M=pathlib.Path('/payload/SOURCE-MANIFEST.json')
 def main():
  p=subprocess.check_output(['blkid','-L','GBPAYLOAD'],text=True).strip();require(bool(p),'No standalone payload')

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Post-install fixture boot inspection only: no Windows or GPT writes."""
 import pathlib,re,json,subprocess
-from dualboot_installer import read_layout,sha_range,COMPAT_HASH
+from dualboot_installer import sha_range,COMPAT_HASH
+from disk_layout import read_layout
 cmd=pathlib.Path('/proc/cmdline').read_text();boot=re.search(r'androidboot.boot_part_uuid=(\S+)',cmd).group(1)
 for p in pathlib.Path('/sys/class/block').glob('nvme*n*'):
  if (p/'partition').exists():continue
