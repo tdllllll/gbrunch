@@ -138,13 +138,26 @@ def collect_module_metadata(root):
 
 
 def stage_firmware(root, output, firmware_manifest):
-    """Hard-link each firmware file declared by the validated XE build manifest."""
+    """Hard-link firmware files from safe relative names under the XE firmware tree."""
     repository = pathlib.Path(root)
     destination = pathlib.Path(output)
+    firmware_root = repository / "build/xe-probe/firmware"
+
     for firmware in firmware_manifest:
+        filename = firmware["name"]
+        relative = pathlib.PurePosixPath(filename)
+        require(
+            isinstance(filename, str)
+            and bool(filename)
+            and "\\" not in filename
+            and not relative.is_absolute()
+            and relative.as_posix() == filename
+            and all(part not in ("", ".", "..") for part in relative.parts),
+            "Unsafe firmware path in XE manifest: " + repr(filename),
+        )
         link_asset(
-            repository / "build/xe-probe/firmware" / firmware["name"],
-            destination / "firmware" / firmware["name"],
+            firmware_root.joinpath(*relative.parts),
+            destination / "firmware" / pathlib.Path(*relative.parts),
         )
 
 

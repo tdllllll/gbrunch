@@ -343,6 +343,18 @@ def verify_native_asset_builder_stages():
             "menuentry 'test' { linux /kernel " + native_manifest["cmdline"] + " }\n"
         )
 
+        try:
+            asset_builder.stage_firmware(
+                root,
+                root / "unsafe-output",
+                [{"name": "../outside.bin"}],
+            )
+        except ValueError as exc:
+            check("Unsafe firmware path" in str(exc))
+        else:
+            raise AssertionError("Firmware path traversal was accepted")
+        check(not (root / "outside.bin").exists())
+
         output = asset_builder.build_native_assets(root, root / "native-assets")
         manifest = json.loads((output / "native-assets.json").read_text())
         check(manifest["physical_boot_enabled"] is False)
