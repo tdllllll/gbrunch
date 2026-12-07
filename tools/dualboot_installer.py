@@ -77,67 +77,352 @@ def unmounted(path):
  for line in pathlib.Path('/proc/swaps').read_text().splitlines()[1:]:
   p=pathlib.Path(line.split()[0]);require(not (p.exists() and stat.S_ISBLK(p.stat().st_mode) and f'{os.major(p.stat().st_rdev)}:{os.minor(p.stat().st_rdev)}' in ids),'Disk has active swap')
  for node in nodes:require(not any((node/'holders').glob('*')),'Disk has active mapped/RAID holders')
-def make_plan(source,target,userdata_gib=32,fixture=False):
- si=identity(source,fixture);ti=identity(target,fixture)
- require(si['path']!=ti['path'] and (fixture or si['rdev']!=ti['rdev']),'Source and destination are the same disk')
- if not fixture:
-  require(si['usb'],'Source must be the external USB Googlebook SSD');require(not ti['usb'],'Destination must be an internal disk')
-  unmounted(source);unmounted(target)
- require(userdata_gib in (16,32,48,64) or (fixture and userdata_gib==0),'Unsupported userdata size')
- sl=read_layout(source);tl=read_layout(target);by={p['name']:p for p in sl['parts']}
- require(set(by)==EXPECTED and len(by)==len(sl['parts']),'Source is not the known Ruby/GBRUNCH partition profile')
- for name,guid in SOURCE_GUIDS.items():require(by[name]['guid']==guid,'Unexpected source compatibility GUID')
- require(by['GBRUNCH']['bytes']==64*MiB,'Unexpected compatibility partition size')
- require(sha_range(source,by['GBRUNCH']['offset'],64*MiB)==COMPAT_HASH,'Source must contain the tested V7 compatibility image')
- require(not any(p['name'] in EXPECTED or p['name']=='GBRUNCH_EFI' for p in tl['parts']),'Destination already contains Googlebook partition names')
- require(any(p['type_guid']==ESP for p in tl['parts']),'Destination lacks a Windows EFI partition')
- windows=[]
- with open(target,'rb') as f:
-  for p in tl['parts']:
-   if p['type_guid']==BASIC:
-    f.seek(p['offset']);boot=f.read(512)
-    require(boot[3:11]!=b'-FVE-FS-','BitLocker volume detected; disable/decrypt it before installation')
-    if boot[3:11]==b'NTFS    ':windows.append(p['guid'])
- require(bool(windows),'Destination must contain an identifiable NTFS Windows partition')
- used={p['index'] for p in tl['parts']};slots=[i for i in range(1,129) if i not in used]
- require(len(slots)>=len(sl['parts']),'Not enough free GPT entries')
- first,last=struct.unpack_from('<QQ',tl['header'],40);gaps=[];cursor=((first*512+MiB-1)//MiB)*MiB
- for p in sorted(tl['parts'],key=lambda p:p['offset']):
-  if p['offset']>cursor:gaps.append((cursor,p['offset']))
-  cursor=((p['offset']+p['bytes']+MiB-1)//MiB)*MiB
- if cursor<(last+1)*512:gaps.append((cursor,(last+1)*512))
- requested=[]
- for p in sorted(sl['parts'],key=lambda p:p['index']):
-  size=(64*MiB if fixture and userdata_gib==0 else userdata_gib*GiB) if p['name']=='userdata' else p['bytes']
-  requested.append((p,((size+MiB-1)//MiB)*MiB))
- total=sum(size for _,size in requested)
- gap=next(((a,b) for a,b in gaps if b-a>=total),None);require(gap is not None,f'Need one unallocated extent of {total/GiB:.2f} GiB. Shrink Windows first; this installer does not resize NTFS.')
- cursor=gap[0];new=[]
- for slot,(p,size) in zip(slots,requested):
-  new.append(dict(index=slot,name='GBRUNCH_EFI' if p['name']=='EFI-SYSTEM' else p['name'],source_name=p['name'],offset=cursor,bytes=size,source_offset=p['offset'],source_bytes=p['bytes'],guid=str(uuid.uuid4()),type_guid=p['type_guid'],attributes=p['attributes']));cursor+=size
- value=dict(version=1,source=si,target=ti,source_gpt_sha256=sl['hash'],target_gpt_sha256=tl['hash'],source_compat_sha256=COMPAT_HASH,existing_partitions=tl['parts'],new_partitions=new,allocation_start=gap[0],allocation_end=cursor,required_bytes=total,userdata_gib=userdata_gib,fixture=fixture,windows_guids=windows,userdata='fresh; external Android data is preserved, not migrated',boot_order='new GBRUNCH entry appended; existing Windows priority is retained')
- value['plan_sha256']=digest(value);return value
+def _unallocated_extents(target_layout):
+    """Return MiB-aligned free extents inside the target GPT usable range."""
+    first_lba, last_lba = struct.unpack_from("<QQ", target_layout["header"], 40)
+    disk_start = first_lba * 512
+    disk_end = (last_lba + 1) * 512
 
-def validate_plan_layout(plan,source_layout,target_layout):
- existing=target_layout['parts'];old_guids={p['guid'] for p in existing};old_indices={p['index'] for p in existing};by={p['name']:p for p in source_layout['parts']};new=plan['new_partitions']
- require(len(new)==len(by) and {p['source_name'] for p in new}==set(by),'Plan does not cover the source profile')
- require(len({p['index'] for p in new})==len(new) and len({p['guid'] for p in new})==len(new),'Duplicate new GPT entries')
- first,last=struct.unpack_from('<QQ',target_layout['header'],40)
- spans=[]
- for p in new:
-  original=by[p['source_name']]
-  require(1<=p['index']<=128 and p['index'] not in old_indices and p['guid'] not in old_guids,'Plan collides with existing GPT entries')
-  uuid.UUID(p['guid'])
-  require(p['source_offset']==original['offset'] and p['source_bytes']==original['bytes'] and p['type_guid']==original['type_guid'] and p['attributes']==original['attributes'],'Source partition mapping changed')
-  require(p['name']==('GBRUNCH_EFI' if original['name']=='EFI-SYSTEM' else original['name']),'Unexpected destination partition name')
-  expected=(64*MiB if plan['fixture'] and plan['userdata_gib']==0 else plan['userdata_gib']*GiB) if p['name']=='userdata' else ((original['bytes']+MiB-1)//MiB)*MiB
-  require(p['bytes']==expected and p['offset']%MiB==0,'Unexpected new extent size/alignment')
-  a,b=p['offset'],p['offset']+p['bytes'];require(first*512<=a<b<=(last+1)*512,'Plan outside GPT usable space')
-  require(all(b<=x['offset'] or a>=x['offset']+x['bytes'] for x in existing),'Plan overlaps an existing Windows partition')
-  spans.append((a,b))
- spans.sort();require(all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),'New extents overlap')
- require(plan['existing_partitions']==existing,'Existing GPT entries changed')
- require(plan['userdata_gib'] in (16,32,48,64) or (plan['fixture'] and plan['userdata_gib']==0),'Unsupported userdata allocation')
+    cursor = ((disk_start + MiB - 1) // MiB) * MiB
+    gaps = []
+    for partition in sorted(target_layout["parts"], key=lambda item: item["offset"]):
+        partition_start = partition["offset"]
+        if partition_start > cursor:
+            gaps.append((cursor, partition_start))
+
+        partition_end = partition_start + partition["bytes"]
+        cursor = ((partition_end + MiB - 1) // MiB) * MiB
+
+    if cursor < disk_end:
+        gaps.append((cursor, disk_end))
+    return gaps
+
+
+def _allocate_new_partitions(source_layout, target_layout, userdata_gib, fixture):
+    """Allocate each source partition into one contiguous free target extent."""
+    existing = target_layout["parts"]
+    used_indices = {partition["index"] for partition in existing}
+    free_slots = [
+        index for index in range(1, 129)
+        if index not in used_indices
+    ]
+    source_partitions = sorted(
+        source_layout["parts"],
+        key=lambda partition: partition["index"],
+    )
+    require(
+        len(free_slots) >= len(source_partitions),
+        "Not enough free GPT entries",
+    )
+
+    requested = []
+    for partition in source_partitions:
+        if partition["name"] == "userdata":
+            size = 64 * MiB if fixture and userdata_gib == 0 else userdata_gib * GiB
+        else:
+            size = partition["bytes"]
+        aligned_size = ((size + MiB - 1) // MiB) * MiB
+        requested.append((partition, aligned_size))
+
+    total_bytes = sum(size for _, size in requested)
+    gap = next(
+        (
+            (start, end)
+            for start, end in _unallocated_extents(target_layout)
+            if end - start >= total_bytes
+        ),
+        None,
+    )
+    require(
+        gap is not None,
+        f"Need one unallocated extent of {total_bytes / GiB:.2f} GiB. "
+        "Shrink Windows first; this installer does not resize NTFS.",
+    )
+
+    allocation_start, allocation_limit = gap
+    cursor = allocation_start
+    new_partitions = []
+    for slot, (partition, size) in zip(free_slots, requested):
+        destination_name = (
+            "GBRUNCH_EFI"
+            if partition["name"] == "EFI-SYSTEM"
+            else partition["name"]
+        )
+        new_partitions.append(
+            dict(
+                index=slot,
+                name=destination_name,
+                source_name=partition["name"],
+                offset=cursor,
+                bytes=size,
+                source_offset=partition["offset"],
+                source_bytes=partition["bytes"],
+                guid=str(uuid.uuid4()),
+                type_guid=partition["type_guid"],
+                attributes=partition["attributes"],
+            )
+        )
+        cursor += size
+
+    return new_partitions, allocation_start, cursor, total_bytes
+
+
+def make_plan(source, target, userdata_gib=32, fixture=False):
+    """Inspect both disks and create a checksummed, non-writing install plan."""
+    source_identity = identity(source, fixture)
+    target_identity = identity(target, fixture)
+    require(
+        source_identity["path"] != target_identity["path"]
+        and (fixture or source_identity["rdev"] != target_identity["rdev"]),
+        "Source and destination are the same disk",
+    )
+
+    if not fixture:
+        require(
+            source_identity["usb"],
+            "Source must be the external USB Googlebook SSD",
+        )
+        require(
+            not target_identity["usb"],
+            "Destination must be an internal disk",
+        )
+        unmounted(source)
+        unmounted(target)
+
+    require(
+        userdata_gib in (16, 32, 48, 64) or (fixture and userdata_gib == 0),
+        "Unsupported userdata size",
+    )
+
+    source_layout = read_layout(source)
+    target_layout = read_layout(target)
+    source_by_name = {
+        partition["name"]: partition
+        for partition in source_layout["parts"]
+    }
+    require(
+        set(source_by_name) == EXPECTED
+        and len(source_by_name) == len(source_layout["parts"]),
+        "Source is not the known Ruby/GBRUNCH partition profile",
+    )
+
+    for name, expected_guid in SOURCE_GUIDS.items():
+        require(
+            source_by_name[name]["guid"] == expected_guid,
+            "Unexpected source compatibility GUID",
+        )
+
+    compatibility_partition = source_by_name["GBRUNCH"]
+    require(
+        compatibility_partition["bytes"] == 64 * MiB,
+        "Unexpected compatibility partition size",
+    )
+    require(
+        sha_range(
+            source,
+            compatibility_partition["offset"],
+            64 * MiB,
+        ) == COMPAT_HASH,
+        "Source must contain the tested V7 compatibility image",
+    )
+
+    target_partitions = target_layout["parts"]
+    require(
+        not any(
+            partition["name"] in EXPECTED
+            or partition["name"] == "GBRUNCH_EFI"
+            for partition in target_partitions
+        ),
+        "Destination already contains Googlebook partition names",
+    )
+    require(
+        any(partition["type_guid"] == ESP for partition in target_partitions),
+        "Destination lacks a Windows EFI partition",
+    )
+
+    windows_guids = []
+    with open(target, "rb") as target_stream:
+        for partition in target_partitions:
+            if partition["type_guid"] != BASIC:
+                continue
+
+            target_stream.seek(partition["offset"])
+            boot_sector = target_stream.read(512)
+            require(
+                boot_sector[3:11] != b"-FVE-FS-",
+                "BitLocker volume detected; disable/decrypt it before installation",
+            )
+            if boot_sector[3:11] == b"NTFS    ":
+                windows_guids.append(partition["guid"])
+
+    require(
+        bool(windows_guids),
+        "Destination must contain an identifiable NTFS Windows partition",
+    )
+
+    (
+        new_partitions,
+        allocation_start,
+        allocation_end,
+        total_bytes,
+    ) = _allocate_new_partitions(
+        source_layout,
+        target_layout,
+        userdata_gib,
+        fixture,
+    )
+
+    plan = dict(
+        version=1,
+        source=source_identity,
+        target=target_identity,
+        source_gpt_sha256=source_layout["hash"],
+        target_gpt_sha256=target_layout["hash"],
+        source_compat_sha256=COMPAT_HASH,
+        existing_partitions=target_partitions,
+        new_partitions=new_partitions,
+        allocation_start=allocation_start,
+        allocation_end=allocation_end,
+        required_bytes=total_bytes,
+        userdata_gib=userdata_gib,
+        fixture=fixture,
+        windows_guids=windows_guids,
+        userdata="fresh; external Android data is preserved, not migrated",
+        boot_order=(
+            "new GBRUNCH entry appended; existing Windows priority is retained"
+        ),
+    )
+    plan["plan_sha256"] = digest(plan)
+    return plan
+
+
+def _validate_planned_partition(
+    partition,
+    source_by_name,
+    existing_guids,
+    existing_indices,
+    usable_start,
+    usable_end,
+    plan,
+):
+    """Validate one planned GPT entry against its source and target layout."""
+    original = source_by_name[partition["source_name"]]
+    require(
+        1 <= partition["index"] <= 128
+        and partition["index"] not in existing_indices
+        and partition["guid"] not in existing_guids,
+        "Plan collides with existing GPT entries",
+    )
+    uuid.UUID(partition["guid"])
+
+    require(
+        partition["source_offset"] == original["offset"]
+        and partition["source_bytes"] == original["bytes"]
+        and partition["type_guid"] == original["type_guid"]
+        and partition["attributes"] == original["attributes"],
+        "Source partition mapping changed",
+    )
+    expected_name = (
+        "GBRUNCH_EFI"
+        if original["name"] == "EFI-SYSTEM"
+        else original["name"]
+    )
+    require(
+        partition["name"] == expected_name,
+        "Unexpected destination partition name",
+    )
+
+    if partition["name"] == "userdata":
+        expected_size = (
+            64 * MiB
+            if plan["fixture"] and plan["userdata_gib"] == 0
+            else plan["userdata_gib"] * GiB
+        )
+    else:
+        expected_size = (
+            (original["bytes"] + MiB - 1) // MiB
+        ) * MiB
+
+    require(
+        partition["bytes"] == expected_size
+        and partition["offset"] % MiB == 0,
+        "Unexpected new extent size/alignment",
+    )
+
+    start = partition["offset"]
+    end = start + partition["bytes"]
+    require(
+        usable_start <= start < end <= usable_end,
+        "Plan outside GPT usable space",
+    )
+    return start, end
+
+
+def validate_plan_layout(plan, source_layout, target_layout):
+    """Revalidate a saved plan against fresh source and destination GPT data."""
+    existing = target_layout["parts"]
+    existing_guids = {partition["guid"] for partition in existing}
+    existing_indices = {partition["index"] for partition in existing}
+    source_by_name = {
+        partition["name"]: partition
+        for partition in source_layout["parts"]
+    }
+    new_partitions = plan["new_partitions"]
+
+    require(
+        len(new_partitions) == len(source_by_name)
+        and {partition["source_name"] for partition in new_partitions}
+        == set(source_by_name),
+        "Plan does not cover the source profile",
+    )
+    require(
+        len({partition["index"] for partition in new_partitions})
+        == len(new_partitions)
+        and len({partition["guid"] for partition in new_partitions})
+        == len(new_partitions),
+        "Duplicate new GPT entries",
+    )
+
+    first_lba, last_lba = struct.unpack_from("<QQ", target_layout["header"], 40)
+    usable_start = first_lba * 512
+    usable_end = (last_lba + 1) * 512
+    spans = []
+
+    for partition in new_partitions:
+        start, end = _validate_planned_partition(
+            partition,
+            source_by_name,
+            existing_guids,
+            existing_indices,
+            usable_start,
+            usable_end,
+            plan,
+        )
+        require(
+            all(
+                end <= old["offset"]
+                or start >= old["offset"] + old["bytes"]
+                for old in existing
+            ),
+            "Plan overlaps an existing Windows partition",
+        )
+        spans.append((start, end))
+
+    spans.sort()
+    require(
+        all(left[1] <= right[0] for left, right in zip(spans, spans[1:])),
+        "New extents overlap",
+    )
+    require(
+        plan["existing_partitions"] == existing,
+        "Existing GPT entries changed",
+    )
+    require(
+        plan["userdata_gib"] in (16, 32, 48, 64)
+        or (plan["fixture"] and plan["userdata_gib"] == 0),
+        "Unsupported userdata allocation",
+    )
+
 
 def command(log,name,*args):
  with (log/(name+'.txt')).open('wb') as f:r=subprocess.run([str(x) for x in args],stdout=f,stderr=subprocess.STDOUT)

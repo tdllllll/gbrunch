@@ -98,6 +98,82 @@ def verify_shared_disk_helpers():
   finally:os.close(src);os.close(dst)
 
 verify_shared_disk_helpers()
+
+
+def verify_installer_plan_allocation():
+    source_parts = [
+        dict(
+            index=1,
+            name="userdata",
+            offset=2 * m.MiB,
+            bytes=4 * m.MiB,
+            type_guid="0fc63daf-8483-4772-8e79-3d69d8477de4",
+            attributes=0,
+        ),
+        dict(
+            index=2,
+            name="EFI-SYSTEM",
+            offset=6 * m.MiB,
+            bytes=3 * m.MiB,
+            type_guid="c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            attributes=0,
+        ),
+    ]
+    existing = [
+        dict(
+            index=1,
+            name="WINDOWS-ESP",
+            guid=str(uuid.uuid4()),
+            type_guid="c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            offset=8 * m.MiB,
+            bytes=8 * m.MiB,
+            attributes=0,
+        )
+    ]
+    target_header = bytearray(512)
+    last_lba = (256 * m.MiB // 512) - 34
+    struct.pack_into("<QQ", target_header, 40, 34, last_lba)
+    source_layout = {"parts": source_parts}
+    target_layout = {"parts": existing, "header": target_header}
+
+    gaps = m._unallocated_extents(target_layout)
+    check(gaps == [(16 * m.MiB, (last_lba + 1) * 512)])
+
+    new, allocation_start, allocation_end, required = (
+        m._allocate_new_partitions(
+            source_layout,
+            target_layout,
+            userdata_gib=0,
+            fixture=True,
+        )
+    )
+    check(allocation_start == 16 * m.MiB)
+    check(required == 67 * m.MiB)
+    check(allocation_end == allocation_start + required)
+    check([part["index"] for part in new] == [2, 3])
+    check([part["name"] for part in new] == ["userdata", "GBRUNCH_EFI"])
+    check([part["bytes"] for part in new] == [64 * m.MiB, 3 * m.MiB])
+
+    plan = {
+        "fixture": True,
+        "userdata_gib": 0,
+        "existing_partitions": existing,
+        "new_partitions": new,
+    }
+    m.validate_plan_layout(plan, source_layout, target_layout)
+
+    overlapping = dict(plan)
+    overlapping["new_partitions"] = [dict(part) for part in new]
+    overlapping["new_partitions"][1]["offset"] = new[0]["offset"]
+    try:
+        m.validate_plan_layout(overlapping, source_layout, target_layout)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Overlapping planned extents were accepted")
+
+
+verify_installer_plan_allocation()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
