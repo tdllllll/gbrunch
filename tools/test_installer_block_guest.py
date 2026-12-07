@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test-only automatic apply, restricted to a clearly marked QEMU NVMe fixture."""
 import pathlib,json,hashlib,fcntl,struct,os,tempfile,uuid,zlib,sys,zipfile
+import shutil
 import dualboot_installer as m
 import disk_layout as disk
 import inspect_recovery
