@@ -8,6 +8,7 @@ import prepare_recovery
 import assemble_native_android as native_builder
 import build_hp_diagnostics as hp_builder
 import build_installer_usb as installer_builder
+import update_external_ssd_macos as external_updater
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -393,6 +394,84 @@ def verify_installer_usb_gpt_image():
 
 
 verify_installer_usb_gpt_image()
+
+
+def verify_external_ssd_target_validation():
+    mib = external_updater.MiB
+    partitions = [
+        {
+            "name": "GBRUNCH",
+            "guid": external_updater.BASE_GUIDS["GBRUNCH"],
+            "offset": 1 * mib,
+            "bytes": 64 * mib,
+        },
+        {
+            "name": "GBVENDOR",
+            "guid": external_updater.BASE_GUIDS["GBVENDOR"],
+            "offset": 65 * mib,
+            "bytes": 16 * mib,
+        },
+        {
+            "name": "GBLOG",
+            "guid": external_updater.LOG_GUID,
+            "offset": 81 * mib,
+            "bytes": 256 * mib,
+        },
+    ]
+    result = {
+        "partitions": partitions,
+        "source_ssd_readonly": True,
+        "graphics_av_checks_passed": True,
+    }
+
+    version_7 = external_updater.validate_targets(
+        result,
+        64 * mib,
+        8 * mib,
+        7,
+    )
+    check(list(version_7) == ["GBRUNCH", "GBVENDOR", "GBLOG"])
+
+    version_5 = external_updater.validate_targets(
+        result,
+        64 * mib,
+        8 * mib,
+        5,
+    )
+    check(list(version_5) == ["GBRUNCH", "GBVENDOR"])
+
+    overlapping = dict(result)
+    overlapping["partitions"] = [dict(part) for part in partitions]
+    overlapping["partitions"][1]["offset"] = 64 * mib
+    try:
+        external_updater.validate_targets(
+            overlapping,
+            64 * mib,
+            8 * mib,
+            7,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Overlapping update partitions were accepted")
+
+    bad_log_geometry = dict(result)
+    bad_log_geometry["partitions"] = [dict(part) for part in partitions]
+    bad_log_geometry["partitions"][2]["bytes"] = 128 * mib
+    try:
+        external_updater.validate_targets(
+            bad_log_geometry,
+            64 * mib,
+            8 * mib,
+            7,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Unexpected GBLOG geometry was accepted")
+
+
+verify_external_ssd_target_validation()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
