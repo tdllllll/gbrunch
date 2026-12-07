@@ -1125,6 +1125,8 @@ def _commit_planned_gpt(
 
     if fault == "gpt":
         raise RuntimeError("Injected GPT commit failure")
+    if fault == "gpt-interrupt":
+        raise KeyboardInterrupt("Injected GPT commit interruption")
 
     write_all(destination_fd, table, 1024)
     write_all(destination_fd, primary_header, 512)
@@ -1267,7 +1269,7 @@ def _write_and_commit_plan(
             transaction,
             fault,
         )
-    except Exception as exc:
+    except BaseException as exc:
         if transaction["gpt_started"]:
             _restore_original_gpt(target_path, target_layout, destination_fd)
         state.update(

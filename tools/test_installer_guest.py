@@ -13,7 +13,7 @@ def protected(path):
  layout=m.read_layout(path);return {p['guid']:m.sha_range(path,p['offset'],p['bytes']) for p in layout['parts']}
 def expect_failure(fn):
  try:fn()
- except (ValueError,RuntimeError,AssertionError):return
+ except (ValueError,RuntimeError,AssertionError,KeyboardInterrupt):return
  raise AssertionError('Expected rejection')
 def main():
  print('TEST_START',flush=True)
@@ -45,7 +45,7 @@ def main():
  scratch=W/'fault-target.raw';sparse_copy(BASE,scratch);p=m.make_plan(S,scratch,0,True);p['new_partitions'][0]['offset']=p['existing_partitions'][0]['offset'];p.pop('plan_sha256');p['plan_sha256']=m.digest(p)
  expect_failure(lambda:m.apply_plan(p,W/'tampered',ASSETS,'INSTALL '+p['plan_sha256'][:12],True));assert protected(scratch)==old;result['overlap_tampering_rejected']=True;scratch.unlink()
  # Both copy and halfway-GPT failures retain the old Windows layout and data.
- for fault in ['copy','gpt']:
+ for fault in ['copy','gpt','gpt-interrupt']:
   sparse_copy(BASE,scratch);p=m.make_plan(S,scratch,0,True);g=m.read_layout(scratch)['hash']
   expect_failure(lambda:m.apply_plan(p,W/('fault-'+fault),ASSETS,'INSTALL '+p['plan_sha256'][:12],True,fault=fault))
   assert m.read_layout(scratch)['hash']==g and protected(scratch)==old
