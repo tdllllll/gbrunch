@@ -800,7 +800,7 @@ def _prepare_target_efi_image(
         stderr=None,
     ).decode()
     kernel_arguments = re.findall(
-        r"^\\s*linux\\s+/EFI/GBRUNCH/kernel\\s+(.+)$",
+        r"^\s*linux\s+/EFI/GBRUNCH/kernel\s+(.+)$",
         config,
         re.M,
     )
