@@ -137,7 +137,7 @@ def verify_installer_plan_allocation():
     target_layout = {"parts": existing, "header": target_header}
 
     gaps = m._unallocated_extents(target_layout)
-    check(gaps == [(16 * m.MiB, (last_lba + 1) * 512)])
+    check(gaps == [\n        (1 * m.MiB, 8 * m.MiB),\n        (16 * m.MiB, (last_lba + 1) * 512),\n    ])
 
     new, allocation_start, allocation_end, required = (
         m._allocate_new_partitions(

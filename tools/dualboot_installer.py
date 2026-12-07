@@ -139,7 +139,7 @@ def _allocate_new_partitions(source_layout, target_layout, userdata_gib, fixture
         "Shrink Windows first; this installer does not resize NTFS.",
     )
 
-    allocation_start, allocation_limit = gap
+    allocation_start, _ = gap
     cursor = allocation_start
     new_partitions = []
     for slot, (partition, size) in zip(free_slots, requested):
