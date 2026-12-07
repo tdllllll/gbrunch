@@ -252,10 +252,10 @@ def verify_installer_apply_helpers():
         check(json.loads((preparation_log / "status.json").read_text()) == state)
 
     boot_output = (
-        "BootCurrent: 0001\\n"
-        "Boot0001* Windows Boot Manager\\n"
-        "Boot000A  GBRUNCH\\n"
-        "BootOrder: 0001,000A\\n"
+        "BootCurrent: 0001\n"
+        "Boot0001* Windows Boot Manager\n"
+        "Boot000A  GBRUNCH\n"
+        "BootOrder: 0001,000A\n"
     )
     check(m._boot_order(boot_output) == "0001,000A")
     check(m._boot_entry_ids(boot_output) == {"0001", "000A"})
