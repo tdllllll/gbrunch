@@ -424,67 +424,214 @@ def validate_plan_layout(plan, source_layout, target_layout):
     )
 
 
-def command(log,name,*args):
- with (log/(name+'.txt')).open('wb') as f:r=subprocess.run([str(x) for x in args],stdout=f,stderr=subprocess.STDOUT)
- require(r.returncode==0,f'{name} failed; see installer log')
-def save(log,name,value):
- p=log/name;p.write_text(json.dumps(value,indent=2)+'\n')
- with p.open('rb') as f:os.fsync(f.fileno())
- os.sync()
-def write_all(fd,data,offset):
- while data:
-  n=os.pwrite(fd,data,offset);require(n>0,'Short write');data=data[n:];offset+=n
-class Writer:
- def __init__(self,fd,plan):self.fd=fd;self.parts=plan['new_partitions']
- def write(self,offset,data):
-  require(any(p['offset']<=offset and offset+len(data)<=p['offset']+p['bytes'] for p in self.parts),'Write escaped planned free-space partitions')
-  write_all(self.fd,data,offset)
+def command(log, name, *args):
+    """Run a helper command and retain its combined output in the install log."""
+    output_path = log / f"{name}.txt"
+    with output_path.open("wb") as output:
+        result = subprocess.run(
+            [str(argument) for argument in args],
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+    require(result.returncode == 0, f"{name} failed; see installer log")
 
-def copy_partition(source_fd,destination_fd,writer,source_path,target_path,partition,local_path=None):
- local=pathlib.Path(local_path) if local_path is not None else None
- size=local.stat().st_size if local else partition['source_bytes']
- require(0<size<=partition['bytes'],'Partition source size exceeds its planned destination')
- fd=os.open(local,os.O_RDONLY) if local else source_fd
- source_offset=0 if local else partition['source_offset']
- digest=hashlib.sha256()
- try:
-  for position in range(0,size,4*MiB):
-   length=min(4*MiB,size-position)
-   block=os.pread(fd,length,source_offset+position)
-   require(len(block)==length,f'{source_path} short read in {partition["name"]}')
-   digest.update(block)
-   writer.write(partition['offset']+position,block)
- finally:
-  if local:os.close(fd)
- os.fsync(destination_fd)
- expected=digest.hexdigest()
- require(sha_range(target_path,partition['offset'],size)==expected,'Copy readback failed: '+partition['name'])
- return expected
-def prepare_payloads(plan,log,assets,source_layout=None):
- source=plan['source']['path'];by={p['source_name']:p for p in plan['new_partitions']};efi=by['EFI-SYSTEM'];scratch=pathlib.Path(tempfile.mkdtemp(prefix='gbrunch-payload-'));fat=scratch/'target-efi.fat'
- with open(source,'rb') as f,open(fat,'wb') as o:f.seek(efi['source_offset']);o.write(f.read(efi['source_bytes']))
- if not plan['fixture']:
-  kernel=subprocess.check_output(['mcopy','-i',str(fat),'::/EFI/GBRUNCH/kernel','-'],stderr=subprocess.DEVNULL)
-  require(hashlib.sha256(kernel).hexdigest()=='7816c5d5b3500093e597b7362ecab103d5a32141b100d3eb7a8b33221fce7f41','Source does not contain the tested Google kernel')
- cfg=subprocess.check_output(['mcopy','-i',str(fat),'::/EFI/GBRUNCH/grub.cfg','-'],stderr=None).decode()
- matches=re.findall(r'^\s*linux\s+/EFI/GBRUNCH/kernel\s+(.+)$',cfg,re.M);require(len(matches)==1,'Source EFI must have one known Android kernel command line')
- cmd=matches[0];require('androidboot.init_rc=/oem/init.gbrunch.rc' in cmd,'Not a GBRUNCH boot configuration')
- source_layout=read_layout(source) if source_layout is None else source_layout
- old=next(p for p in source_layout['parts'] if p['name']=='boot_a')['guid'];new=by['boot_a']['guid'];require('androidboot.boot_part_uuid='+old in cmd,'Source boot UUID does not match source GPT')
- cmd=cmd.replace('androidboot.boot_part_uuid='+old,'androidboot.boot_part_uuid='+new)
- require(assets.joinpath('internal-BOOTX64.EFI').is_file(),'Internal GRUB loader asset missing')
- # Separate FAT label and a separate EFI partition; Windows ESP never receives writes.
- command(log,'efi-label','mlabel','-i',fat,'-N',uuid.uuid4().hex[:8],'::GBRUNCH_INT')
- out=log/'target-grub.cfg';out.write_text(render_boot_menu(cmd))
- command(log,'efi-config','mcopy','-o','-i',fat,out,'::/EFI/GBRUNCH/grub.cfg')
- command(log,'efi-loader','mcopy','-o','-i',fat,assets/'internal-BOOTX64.EFI','::/EFI/BOOT/BOOTX64.EFI')
- command(log,'efi-fsck','fsck.fat','-n',fat)
- fresh=scratch/'target-log.fat'
- with fresh.open('wb') as f:f.truncate(by['GBLOG']['bytes'])
- args=['mformat','-i',fresh,'-v','GBRUNCH_LOG']
- if by['GBLOG']['bytes']>=64*MiB:args+=['-F']
- command(log,'log-format',*args,'::')
- return {'EFI-SYSTEM':fat,'GBLOG':fresh}
+
+def save(log, name, value):
+    """Persist one JSON status/plan record before proceeding to the next phase."""
+    path = log / name
+    path.write_text(json.dumps(value, indent=2) + "\n")
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+    os.sync()
+
+
+def write_all(fd, data, offset):
+    """Write every byte at the requested offset, failing on a short write."""
+    while data:
+        written = os.pwrite(fd, data, offset)
+        require(written > 0, "Short write")
+        data = data[written:]
+        offset += written
+
+
+class Writer:
+    """Restrict installer writes to extents recorded in the reviewed plan."""
+
+    def __init__(self, fd, plan):
+        self.fd = fd
+        self.partitions = plan["new_partitions"]
+
+    def write(self, offset, data):
+        write_end = offset + len(data)
+        is_planned = any(
+            partition["offset"] <= offset
+            and write_end <= partition["offset"] + partition["bytes"]
+            for partition in self.partitions
+        )
+        require(is_planned, "Write escaped planned free-space partitions")
+        write_all(self.fd, data, offset)
+
+
+def copy_partition(
+    source_fd,
+    destination_fd,
+    writer,
+    source_path,
+    target_path,
+    partition,
+    local_path=None,
+):
+    """Copy one source/local payload into its planned extent and verify readback."""
+    local_file = pathlib.Path(local_path) if local_path is not None else None
+    copy_size = (
+        local_file.stat().st_size
+        if local_file is not None
+        else partition["source_bytes"]
+    )
+    require(
+        0 < copy_size <= partition["bytes"],
+        "Partition source size exceeds its planned destination",
+    )
+
+    read_fd = os.open(local_file, os.O_RDONLY) if local_file is not None else source_fd
+    source_offset = 0 if local_file is not None else partition["source_offset"]
+    hasher = hashlib.sha256()
+    try:
+        for position in range(0, copy_size, 4 * MiB):
+            length = min(4 * MiB, copy_size - position)
+            block = os.pread(read_fd, length, source_offset + position)
+            require(
+                len(block) == length,
+                f"{source_path} short read in {partition['name']}",
+            )
+            hasher.update(block)
+            writer.write(partition["offset"] + position, block)
+    finally:
+        if local_file is not None:
+            os.close(read_fd)
+
+    os.fsync(destination_fd)
+    expected_digest = hasher.hexdigest()
+    actual_digest = sha_range(target_path, partition["offset"], copy_size)
+    require(
+        actual_digest == expected_digest,
+        "Copy readback failed: " + partition["name"],
+    )
+    return expected_digest
+
+
+def prepare_payloads(plan, log, assets, source_layout=None):
+    """Build target-specific EFI and log images before any destination writes."""
+    source_path = plan["source"]["path"]
+    target_partitions = {
+        partition["source_name"]: partition
+        for partition in plan["new_partitions"]
+    }
+    efi_partition = target_partitions["EFI-SYSTEM"]
+
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="gbrunch-payload-"))
+    efi_image = scratch / "target-efi.fat"
+    with open(source_path, "rb") as source_stream, efi_image.open("wb") as output:
+        source_stream.seek(efi_partition["source_offset"])
+        output.write(source_stream.read(efi_partition["source_bytes"]))
+
+    if not plan["fixture"]:
+        kernel = subprocess.check_output(
+            ["mcopy", "-i", str(efi_image), "::/EFI/GBRUNCH/kernel", "-"],
+            stderr=subprocess.DEVNULL,
+        )
+        require(
+            hashlib.sha256(kernel).hexdigest()
+            == "7816c5d5b3500093e597b7362ecab103d5a32141b100d3eb7a8b33221fce7f41",
+            "Source does not contain the tested Google kernel",
+        )
+
+    config = subprocess.check_output(
+        ["mcopy", "-i", str(efi_image), "::/EFI/GBRUNCH/grub.cfg", "-"],
+        stderr=None,
+    ).decode()
+    kernel_arguments = re.findall(
+        r"^\s*linux\s+/EFI/GBRUNCH/kernel\s+(.+)$",
+        config,
+        re.M,
+    )
+    require(
+        len(kernel_arguments) == 1,
+        "Source EFI must have one known Android kernel command line",
+    )
+
+    command_line = kernel_arguments[0]
+    require(
+        "androidboot.init_rc=/oem/init.gbrunch.rc" in command_line,
+        "Not a GBRUNCH boot configuration",
+    )
+
+    if source_layout is None:
+        source_layout = read_layout(source_path)
+    source_boot_guid = next(
+        partition["guid"]
+        for partition in source_layout["parts"]
+        if partition["name"] == "boot_a"
+    )
+    target_boot_guid = target_partitions["boot_a"]["guid"]
+    old_argument = "androidboot.boot_part_uuid=" + source_boot_guid
+    new_argument = "androidboot.boot_part_uuid=" + target_boot_guid
+    require(
+        old_argument in command_line,
+        "Source boot UUID does not match source GPT",
+    )
+    command_line = command_line.replace(old_argument, new_argument)
+
+    loader = assets / "internal-BOOTX64.EFI"
+    require(loader.is_file(), "Internal GRUB loader asset missing")
+
+    # Use a dedicated FAT image; the Windows EFI System Partition is never written.
+    command(
+        log,
+        "efi-label",
+        "mlabel",
+        "-i",
+        efi_image,
+        "-N",
+        uuid.uuid4().hex[:8],
+        "::GBRUNCH_INT",
+    )
+    grub_config = log / "target-grub.cfg"
+    grub_config.write_text(render_boot_menu(command_line))
+    command(
+        log,
+        "efi-config",
+        "mcopy",
+        "-o",
+        "-i",
+        efi_image,
+        grub_config,
+        "::/EFI/GBRUNCH/grub.cfg",
+    )
+    command(
+        log,
+        "efi-loader",
+        "mcopy",
+        "-o",
+        "-i",
+        efi_image,
+        loader,
+        "::/EFI/BOOT/BOOTX64.EFI",
+    )
+    command(log, "efi-fsck", "fsck.fat", "-n", efi_image)
+
+    log_image = scratch / "target-log.fat"
+    with log_image.open("wb") as output:
+        output.truncate(target_partitions["GBLOG"]["bytes"])
+
+    format_args = ["mformat", "-i", log_image, "-v", "GBRUNCH_LOG"]
+    if target_partitions["GBLOG"]["bytes"] >= 64 * MiB:
+        format_args.append("-F")
+    command(log, "log-format", *format_args, "::")
+
+    return {"EFI-SYSTEM": efi_image, "GBLOG": log_image}
+
+
 def apply_plan(plan,log,assets,confirmation,fixture=False,fault=None):
  check=dict(plan);h=check.pop('plan_sha256');require(digest(check)==h,'Plan checksum mismatch')
  require(plan['fixture']==fixture,'Fixture/live mode mismatch')
@@ -570,9 +717,58 @@ def apply_plan(plan,log,assets,confirmation,fixture=False,fault=None):
  state['phase']='complete';state['source_gpt_unchanged']=read_layout(source)['hash']==plan['source_gpt_sha256'];save(log,'status.json',state);return state
 
 def main():
- a=argparse.ArgumentParser(description=__doc__);a.add_argument('--source',required=True);a.add_argument('--target',required=True);a.add_argument('--userdata-gib',type=int,default=32);a.add_argument('--plan',type=pathlib.Path,required=True);a.add_argument('--apply',action='store_true');a.add_argument('--confirm');a.add_argument('--logs',type=pathlib.Path);a.add_argument('--assets',type=pathlib.Path,default=pathlib.Path('/installer'));a.add_argument('--fixture',action='store_true',help=argparse.SUPPRESS);args=a.parse_args()
- if args.apply:
-  require(args.logs is not None and args.confirm is not None,'Apply requires logs and exact confirmation');plan=json.loads(args.plan.read_text());require(str(pathlib.Path(args.source).resolve())==plan['source']['path'] and str(pathlib.Path(args.target).resolve())==plan['target']['path'],'Requested disks differ from saved plan');print(json.dumps(apply_plan(plan,args.logs,args.assets,args.confirm,args.fixture),indent=2))
- else:
-  require(not args.plan.exists(),'Refusing to overwrite a plan');plan=make_plan(args.source,args.target,args.userdata_gib,args.fixture);args.plan.write_text(json.dumps(plan,indent=2)+'\n');print(json.dumps(plan,indent=2));print('To apply this exact plan, confirmation is INSTALL '+plan['plan_sha256'][:12])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--userdata-gib", type=int, default=32)
+    parser.add_argument("--plan", type=pathlib.Path, required=True)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--confirm")
+    parser.add_argument("--logs", type=pathlib.Path)
+    parser.add_argument(
+        "--assets",
+        type=pathlib.Path,
+        default=pathlib.Path("/installer"),
+    )
+    parser.add_argument("--fixture", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if args.apply:
+        require(
+            args.logs is not None and args.confirm is not None,
+            "Apply requires logs and exact confirmation",
+        )
+        plan = json.loads(args.plan.read_text())
+        requested_source = str(pathlib.Path(args.source).resolve())
+        requested_target = str(pathlib.Path(args.target).resolve())
+        require(
+            requested_source == plan["source"]["path"]
+            and requested_target == plan["target"]["path"],
+            "Requested disks differ from saved plan",
+        )
+        result = apply_plan(
+            plan,
+            args.logs,
+            args.assets,
+            args.confirm,
+            args.fixture,
+        )
+        print(json.dumps(result, indent=2))
+        return
+
+    require(not args.plan.exists(), "Refusing to overwrite a plan")
+    plan = make_plan(
+        args.source,
+        args.target,
+        args.userdata_gib,
+        args.fixture,
+    )
+    args.plan.write_text(json.dumps(plan, indent=2) + "\n")
+    print(json.dumps(plan, indent=2))
+    print(
+        "To apply this exact plan, confirmation is INSTALL "
+        + plan["plan_sha256"][:12]
+    )
+
+
 if __name__=='__main__':main()
