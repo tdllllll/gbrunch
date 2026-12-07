@@ -7,6 +7,7 @@ import inspect_recovery
 import prepare_recovery
 import assemble_native_android as native_builder
 import build_hp_diagnostics as hp_builder
+import build_installer_usb as installer_builder
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -343,6 +344,55 @@ def verify_hp_diagnostic_module_closure():
 
 
 verify_hp_diagnostic_module_closure()
+
+
+def verify_installer_usb_gpt_image():
+    with tempfile.TemporaryDirectory(prefix="gbrunch-installer-gpt-") as td:
+        root = pathlib.Path(td)
+        efi_payload = root / "efi.fat"
+        log_payload = root / "logs.fat"
+        efi_bytes = b"E" * (1 << 20)
+        log_bytes = b"L" * (1 << 20)
+        efi_payload.write_bytes(efi_bytes)
+        log_payload.write_bytes(log_bytes)
+
+        partitions = [
+            {
+                "name": "GBINSTALL_E",
+                "guid": "4fe080cf-cb3e-4bd2-96f8-944140950d72",
+                "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                "offset": 1 << 20,
+                "bytes": 1 << 20,
+                "file": str(efi_payload),
+            },
+            {
+                "name": "GBINSTALL",
+                "guid": "3718f757-a9fb-4556-a10d-a7907eafda47",
+                "type": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+                "offset": 3 << 20,
+                "bytes": 1 << 20,
+                "file": str(log_payload),
+            },
+        ]
+        image = root / "installer.raw"
+        installer_builder.gpt_image(image, partitions, 8 << 20)
+        layout = disk.read_layout(image)
+
+        check(
+            [part["name"] for part in layout["parts"]]
+            == ["GBINSTALL_E", "GBINSTALL"]
+        )
+        check(layout["parts"][0]["offset"] == 1 << 20)
+        check(layout["parts"][1]["offset"] == 3 << 20)
+        check(image.stat().st_size == 8 << 20)
+        with image.open("rb") as stream:
+            stream.seek(1 << 20)
+            check(stream.read(len(efi_bytes)) == efi_bytes)
+            stream.seek(3 << 20)
+            check(stream.read(len(log_bytes)) == log_bytes)
+
+
+verify_installer_usb_gpt_image()
 check(inspect_recovery.gpt is disk.gpt, "Recovery inspector does not use the shared GPT parser")
 check(m.read_layout is disk.read_layout, "Installer does not re-export the shared GPT snapshot reader")
 check(m.gpt_payload is disk.gpt_payload, "Installer GPT writer facade differs from the shared writer")
