@@ -2,7 +2,7 @@
 """GPT layout primitives shared by installers, builders and recovery tools.
 
 This module owns GPT parsing, geometry validation and metadata generation.
-It does not choose a target device or perform writes; callers own those policies.
+It does not select target devices or perform writes; callers own those policies.
 """
 import fcntl
 import hashlib
@@ -14,9 +14,13 @@ import zlib
 
 SECTOR_SIZE = 512
 GPT_ENTRY_SIZE = 128
+GPT_HEADER_SIZE = 92
+GPT_SIGNATURE = b"EFI PART"
+PROTECTIVE_MBR_SIGNATURE = b"\x55\xaa"
 
 
 def require(condition, message):
+    """Raise a stable validation error instead of relying on optimizable assert."""
     if not condition:
         raise ValueError(message)
 
@@ -30,55 +34,84 @@ def read_exact(stream, length, description):
     return data
 
 
-def u32(data, offset):
-    return struct.unpack_from("<I", data, offset)[0]
-
-
 def capacity(path):
- s=os.stat(path)
- if stat.S_ISREG(s.st_mode):return s.st_size
- with open(path,'rb',buffering=0) as f:return struct.unpack('Q',fcntl.ioctl(f,0x80081272,bytes(8)))[0]
+    """Return byte capacity for a regular image or a block device."""
+    info = os.stat(path)
+    if stat.S_ISREG(info.st_mode):
+        return info.st_size
+
+    with open(path, "rb", buffering=0) as stream:
+        return struct.unpack(
+            "Q", fcntl.ioctl(stream, 0x80081272, bytes(8))
+        )[0]
+
+
+def _header_crc(header):
+    header_size = struct.unpack_from("<I", header, 12)[0]
+    require(
+        GPT_HEADER_SIZE <= header_size <= len(header),
+        "Invalid GPT header size",
+    )
+    crc_data = bytearray(header[:header_size])
+    stored_crc = struct.unpack_from("<I", crc_data, 16)[0]
+    crc_data[16:20] = bytes(4)
+    return stored_crc, zlib.crc32(crc_data)
 
 
 def gpt(stream):
-    """Read and cross-check primary and backup GPT headers and entry arrays."""
-    stream.seek(0, 2)
+    """Read partitions after validating both GPT headers and both entry arrays."""
+    stream.seek(0, os.SEEK_END)
     image_size = stream.tell()
-    require(image_size >= 1024, "Image is too small to contain GPT headers")
+    require(image_size >= 2 * SECTOR_SIZE, "Image is too small to contain GPT")
 
-    stream.seek(512)
-    header = read_exact(stream, 512, "primary GPT header")
-    require(header[:8] == b"EFI PART", "Invalid primary GPT signature")
-    header_size = u32(header, 12)
-    require(92 <= header_size <= 512, "Invalid primary GPT header size")
+    stream.seek(SECTOR_SIZE)
+    primary_header = read_exact(stream, SECTOR_SIZE, "primary GPT header")
+    require(primary_header[:8] == GPT_SIGNATURE, "Invalid primary GPT signature")
 
-    header_for_crc = bytearray(header[:header_size])
-    header_crc = u32(header, 16)
-    header_for_crc[16:20] = bytes(4)
-    require(zlib.crc32(header_for_crc) == header_crc, "Primary GPT header CRC mismatch")
+    primary_crc, computed_primary_crc = _header_crc(primary_header)
+    require(
+        computed_primary_crc == primary_crc,
+        "Primary GPT header CRC mismatch",
+    )
 
-    table_lba, entry_count, entry_size = struct.unpack_from("<QII", header, 72)
+    primary_table_lba, entry_count, entry_size = struct.unpack_from(
+        "<QII", primary_header, 72
+    )
     require(entry_count > 0, "Primary GPT has no partition entries")
-    require(entry_size >= 128 and entry_size % 8 == 0, "Invalid GPT entry size")
+    require(
+        entry_size >= GPT_ENTRY_SIZE and entry_size % 8 == 0,
+        "Invalid GPT entry size",
+    )
+
     table_bytes = entry_count * entry_size
-    require(table_lba * 512 + table_bytes <= image_size, "Primary GPT entry array exceeds image")
+    require(
+        primary_table_lba * SECTOR_SIZE + table_bytes <= image_size,
+        "Primary GPT entry array exceeds image",
+    )
+    stream.seek(primary_table_lba * SECTOR_SIZE)
+    primary_entries = read_exact(
+        stream, table_bytes, "primary GPT entry array"
+    )
+    primary_table_crc = struct.unpack_from("<I", primary_header, 88)[0]
+    require(
+        zlib.crc32(primary_entries) == primary_table_crc,
+        "Primary GPT entry-array CRC mismatch",
+    )
 
-    stream.seek(table_lba * 512)
-    entries = read_exact(stream, table_bytes, "primary GPT entry array")
-    require(zlib.crc32(entries) == u32(header, 88), "Primary GPT entry-array CRC mismatch")
+    backup_lba = struct.unpack_from("<Q", primary_header, 32)[0]
+    require(
+        backup_lba * SECTOR_SIZE + SECTOR_SIZE <= image_size,
+        "Backup GPT header exceeds image",
+    )
+    stream.seek(backup_lba * SECTOR_SIZE)
+    backup_header = read_exact(stream, SECTOR_SIZE, "backup GPT header")
+    require(backup_header[:8] == GPT_SIGNATURE, "Invalid backup GPT signature")
 
-    backup_lba = struct.unpack_from("<Q", header, 32)[0]
-    require(backup_lba * 512 + 512 <= image_size, "Backup GPT header exceeds image")
-    stream.seek(backup_lba * 512)
-    backup_header = read_exact(stream, 512, "backup GPT header")
-    require(backup_header[:8] == b"EFI PART", "Invalid backup GPT signature")
-
-    backup_size = u32(backup_header, 12)
-    require(92 <= backup_size <= 512, "Invalid backup GPT header size")
-    backup_for_crc = bytearray(backup_header[:backup_size])
-    backup_crc = u32(backup_header, 16)
-    backup_for_crc[16:20] = bytes(4)
-    require(zlib.crc32(backup_for_crc) == backup_crc, "Backup GPT header CRC mismatch")
+    backup_crc, computed_backup_crc = _header_crc(backup_header)
+    require(
+        computed_backup_crc == backup_crc,
+        "Backup GPT header CRC mismatch",
+    )
 
     backup_table_lba, backup_count, backup_entry_size = struct.unpack_from(
         "<QII", backup_header, 72
@@ -87,104 +120,325 @@ def gpt(stream):
         (backup_count, backup_entry_size) == (entry_count, entry_size),
         "Primary and backup GPT geometries differ",
     )
+
     backup_table_bytes = backup_count * backup_entry_size
     require(
-        backup_table_lba * 512 + backup_table_bytes <= image_size,
+        backup_table_lba * SECTOR_SIZE + backup_table_bytes <= image_size,
         "Backup GPT entry array exceeds image",
     )
-    stream.seek(backup_table_lba * 512)
-    backup_entries = read_exact(stream, backup_table_bytes, "backup GPT entry array")
-    require(zlib.crc32(backup_entries) == u32(backup_header, 88), "Backup GPT entry-array CRC mismatch")
-    require(backup_entries == entries, "Primary and backup GPT entry arrays differ")
+    stream.seek(backup_table_lba * SECTOR_SIZE)
+    backup_entries = read_exact(
+        stream, backup_table_bytes, "backup GPT entry array"
+    )
+    backup_table_crc = struct.unpack_from("<I", backup_header, 88)[0]
+    require(
+        zlib.crc32(backup_entries) == backup_table_crc,
+        "Backup GPT entry-array CRC mismatch",
+    )
+    require(
+        backup_entries == primary_entries,
+        "Primary and backup GPT entry arrays differ",
+    )
 
     partitions = []
     for index in range(entry_count):
-        entry = entries[index * entry_size : (index + 1) * entry_size]
+        start = index * entry_size
+        entry = primary_entries[start : start + entry_size]
         if not any(entry[:16]):
             continue
 
-        first_lba, last_lba, attributes = struct.unpack_from("<QQQ", entry, 32)
-        require(first_lba <= last_lba, f"Invalid LBA range in GPT entry {index + 1}")
+        first_lba, last_lba, attributes = struct.unpack_from(
+            "<QQQ", entry, 32
+        )
+        require(
+            first_lba <= last_lba,
+            f"Invalid LBA range in GPT entry {index + 1}",
+        )
         name = entry[56:128].decode("utf-16le").rstrip("\0")
         partitions.append(
-            dict(
-                index=index + 1,
-                name=name,
-                offset=first_lba * 512,
-                bytes=(last_lba - first_lba + 1) * 512,
-                first_lba=first_lba,
-                last_lba=last_lba,
-                attributes=attributes,
-                type_guid=str(uuid.UUID(bytes_le=entry[:16])),
-                guid=str(uuid.UUID(bytes_le=entry[16:32])),
-            )
+            {
+                "index": index + 1,
+                "name": name,
+                "offset": first_lba * SECTOR_SIZE,
+                "bytes": (last_lba - first_lba + 1) * SECTOR_SIZE,
+                "first_lba": first_lba,
+                "last_lba": last_lba,
+                "attributes": attributes,
+                "type_guid": str(uuid.UUID(bytes_le=entry[:16])),
+                "guid": str(uuid.UUID(bytes_le=entry[16:32])),
+            }
         )
+
     return partitions
 
 
-def read_layout(path,allowed_entry_counts=(128,),allow_hybrid_mbr=False,require_backup_at_end=True):
- """Read a checked GPT snapshot; callers retain their own media/profile policy."""
- with open(path,'rb',buffering=0) as f:
-  parts=gpt(f)
-  f.seek(0);mbr=f.read(512);header=f.read(512)
-  require(len(mbr)==512 and len(header)==512,'Truncated protective MBR or primary GPT header')
-  table_lba,count,entry_size=struct.unpack_from('<QII',header,72)
-  require(table_lba==2 and count in allowed_entry_counts and entry_size==128,'Unsupported GPT geometry')
-  table_bytes=count*entry_size
-  require(table_bytes>0 and table_bytes%512==0,'GPT entry array must occupy whole sectors')
-  table_sectors=table_bytes//512
-  backup=struct.unpack_from('<Q',header,32)[0]
-  stream_size=capacity(path)
-  require(backup*512+512<=stream_size,'Backup GPT header exceeds disk')
-  if require_backup_at_end:
-   require((backup+1)*512==stream_size,'GPT must already match disk size')
-  f.seek(backup*512);backup_header=f.read(512)
-  require(len(backup_header)==512 and backup_header[:8]==b'EFI PART','Invalid backup GPT header')
-  backup_table_lba,backup_count,backup_entry_size=struct.unpack_from('<QII',backup_header,72)
-  require((backup_count,backup_entry_size)==(count,entry_size),'Primary/backup GPT geometry differs')
-  require(backup_table_lba+table_sectors==backup,'Backup GPT entry array is not adjacent to its header')
-  f.seek(table_lba*512);table=f.read(table_bytes)
-  require(len(table)==table_bytes,'Truncated primary GPT entry array')
-  f.seek(backup_table_lba*512);tail=f.read(table_bytes+512)
-  require(len(tail)==table_bytes+512 and tail[:table_bytes]==table,'Primary/backup GPT entry arrays differ')
- require(mbr[510:]==b'\x55\xaa','Invalid protective MBR signature')
- protective=any(mbr[446+i*16+4]==0xee for i in range(4))
- require(protective,'Protective GPT MBR entry is missing')
- if not allow_hybrid_mbr:
-  require(mbr[450]==0xee and all(mbr[446+i*16+4]==0 for i in [1,2,3]),'Hybrid MBR refused')
- spans=sorted((p['offset'],p['offset']+p['bytes']) for p in parts)
- require(all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),'Overlapping GPT partitions')
- first,last=struct.unpack_from('<QQ',header,40)
- require(all(first*512<=a<b<=(last+1)*512 for a,b in spans),'Partition outside usable GPT range')
- return dict(parts=parts,mbr=mbr,header=header,table=table,tail=tail,backup=backup,
-             table_sectors=table_sectors,hash=hashlib.sha256(mbr+header+table+tail).hexdigest())
+def read_layout(
+    path,
+    allowed_entry_counts=(128,),
+    allow_hybrid_mbr=False,
+    require_backup_at_end=True,
+):
+    """Read a validated GPT snapshot while applying the caller's media policy."""
+    with open(path, "rb", buffering=0) as stream:
+        partitions = gpt(stream)
+        stream.seek(0)
+        mbr = read_exact(stream, SECTOR_SIZE, "protective MBR")
+        header = read_exact(stream, SECTOR_SIZE, "primary GPT header")
+
+        table_lba, entry_count, entry_size = struct.unpack_from(
+            "<QII", header, 72
+        )
+        require(
+            table_lba == 2
+            and entry_count in allowed_entry_counts
+            and entry_size == GPT_ENTRY_SIZE,
+            "Unsupported GPT geometry",
+        )
+
+        table_bytes = entry_count * entry_size
+        require(
+            table_bytes > 0 and table_bytes % SECTOR_SIZE == 0,
+            "GPT entry array must occupy whole sectors",
+        )
+        table_sectors = table_bytes // SECTOR_SIZE
+        backup_lba = struct.unpack_from("<Q", header, 32)[0]
+        image_size = capacity(path)
+        require(
+            backup_lba * SECTOR_SIZE + SECTOR_SIZE <= image_size,
+            "Backup GPT header exceeds disk",
+        )
+        if require_backup_at_end:
+            require(
+                (backup_lba + 1) * SECTOR_SIZE == image_size,
+                "GPT must already match disk size",
+            )
+
+        stream.seek(backup_lba * SECTOR_SIZE)
+        backup_header = read_exact(
+            stream, SECTOR_SIZE, "backup GPT header"
+        )
+        require(
+            backup_header[:8] == GPT_SIGNATURE,
+            "Invalid backup GPT header",
+        )
+        backup_table_lba, backup_count, backup_entry_size = struct.unpack_from(
+            "<QII", backup_header, 72
+        )
+        require(
+            (backup_count, backup_entry_size) == (entry_count, entry_size),
+            "Primary/backup GPT geometry differs",
+        )
+        require(
+            backup_table_lba + table_sectors == backup_lba,
+            "Backup GPT entry array is not adjacent to its header",
+        )
+
+        stream.seek(table_lba * SECTOR_SIZE)
+        table = read_exact(stream, table_bytes, "primary GPT entry array")
+        stream.seek(backup_table_lba * SECTOR_SIZE)
+        tail = read_exact(
+            stream, table_bytes + SECTOR_SIZE, "backup GPT entry array and header"
+        )
+        require(
+            tail[:table_bytes] == table,
+            "Primary/backup GPT entry arrays differ",
+        )
+
+    require(
+        mbr[510:512] == PROTECTIVE_MBR_SIGNATURE,
+        "Invalid protective MBR signature",
+    )
+    has_protective_entry = any(
+        mbr[446 + index * 16 + 4] == 0xEE
+        for index in range(4)
+    )
+    require(has_protective_entry, "Protective GPT MBR entry is missing")
+
+    if not allow_hybrid_mbr:
+        require(
+            mbr[450] == 0xEE
+            and all(mbr[446 + index * 16 + 4] == 0 for index in (1, 2, 3)),
+            "Hybrid MBR refused",
+        )
+
+    spans = sorted(
+        (part["offset"], part["offset"] + part["bytes"])
+        for part in partitions
+    )
+    require(
+        all(left[1] <= right[0] for left, right in zip(spans, spans[1:])),
+        "Overlapping GPT partitions",
+    )
+    first_usable_lba, last_usable_lba = struct.unpack_from(
+        "<QQ", header, 40
+    )
+    require(
+        all(
+            first_usable_lba * SECTOR_SIZE <= start
+            < end <= (last_usable_lba + 1) * SECTOR_SIZE
+            for start, end in spans
+        ),
+        "Partition outside usable GPT range",
+    )
+
+    snapshot_hash = hashlib.sha256(
+        mbr + header + table + tail
+    ).hexdigest()
+    return {
+        "parts": partitions,
+        "mbr": mbr,
+        "header": header,
+        "table": table,
+        "tail": tail,
+        "backup": backup_lba,
+        "table_sectors": table_sectors,
+        "hash": snapshot_hash,
+    }
 
 
-def next_free_gpt_index(table,entry_count,entry_size=128,reserved=()):
- require(entry_size==128 and len(table)==entry_count*entry_size,'Unsupported GPT entry geometry')
- reserved=set(reserved)
- for index in range(entry_count):
-  number=index+1
-  if number not in reserved and not any(table[index*entry_size:index*entry_size+16]):
-   return number
- raise ValueError('GPT has no free partition entry')
+def next_free_gpt_index(table, entry_count, entry_size=GPT_ENTRY_SIZE, reserved=()):
+    """Return the first unused one-based GPT entry index."""
+    require(
+        entry_size == GPT_ENTRY_SIZE
+        and len(table) == entry_count * entry_size,
+        "Unsupported GPT entry geometry",
+    )
+    reserved_indices = set(reserved)
 
-def gpt_payload(layout,new,disk_bytes=None):
- table=bytearray(layout['table'])
- require(len(table)%512==0,'GPT entry table is not sector aligned')
- table_sectors=len(table)//512
- require(table_sectors>0,'GPT entry table is empty')
- for p in new:
-  off=(p['index']-1)*128;require(not any(table[off:off+128]),'Planned GPT slot is occupied')
-  ent=bytearray(128);ent[:16]=uuid.UUID(p['type_guid']).bytes_le;ent[16:32]=uuid.UUID(p['guid']).bytes_le;struct.pack_into('<QQQ',ent,32,p['offset']//512,(p['offset']+p['bytes'])//512-1,p['attributes']);n=p['name'].encode('utf-16le');require(len(n)<=72,'Partition name too long');ent[56:56+len(n)]=n;table[off:off+128]=ent
- backup_lba=layout['backup']
- header=bytearray(layout['header'])
- if disk_bytes is not None:
-  require(disk_bytes%512==0,'Disk size must be sector aligned')
-  backup_lba=disk_bytes//512-1
-  require(backup_lba>table_sectors+2,'Disk is too small for the expanded GPT')
-  struct.pack_into('<Q',header,32,backup_lba)
-  struct.pack_into('<Q',header,48,backup_lba-table_sectors-1)
- struct.pack_into('<I',header,88,zlib.crc32(table));struct.pack_into('<I',header,16,0);struct.pack_into('<I',header,16,zlib.crc32(header[:92]))
- backup=bytearray(header);struct.pack_into('<QQ',backup,24,backup_lba,1);struct.pack_into('<Q',backup,72,backup_lba-table_sectors);struct.pack_into('<I',backup,16,0);struct.pack_into('<I',backup,16,zlib.crc32(backup[:92]))
- return bytes(table),bytes(header),bytes(backup)
+    for zero_based_index in range(entry_count):
+        index = zero_based_index + 1
+        entry_start = zero_based_index * entry_size
+        entry_type_guid = table[entry_start : entry_start + 16]
+        if index not in reserved_indices and not any(entry_type_guid):
+            return index
+
+    raise ValueError("GPT has no free partition entry")
+
+
+def _updated_header_crc(header):
+    header_size = struct.unpack_from("<I", header, 12)[0]
+    require(
+        GPT_HEADER_SIZE <= header_size <= len(header),
+        "Invalid GPT header size",
+    )
+    struct.pack_into("<I", header, 16, 0)
+    crc = zlib.crc32(header[:header_size])
+    struct.pack_into("<I", header, 16, crc)
+
+
+def gpt_payload(layout, new_partitions, disk_bytes=None):
+    """Create matching primary/backup GPT metadata for additional partitions."""
+    table = bytearray(layout["table"])
+    header = bytearray(layout["header"])
+
+    table_lba, entry_count, entry_size = struct.unpack_from(
+        "<QII", header, 72
+    )
+    require(
+        entry_size == GPT_ENTRY_SIZE
+        and len(table) == entry_count * entry_size
+        and len(table) % SECTOR_SIZE == 0,
+        "Unsupported GPT entry-table geometry",
+    )
+    table_sectors = len(table) // SECTOR_SIZE
+    require(table_sectors > 0, "GPT entry table is empty")
+
+    added_spans = []
+    for partition in new_partitions:
+        index = partition["index"]
+        require(
+            1 <= index <= entry_count,
+            "Planned GPT entry index is outside the entry table",
+        )
+        entry_offset = (index - 1) * entry_size
+        entry_end = entry_offset + entry_size
+        require(
+            not any(table[entry_offset:entry_end]),
+            "Planned GPT slot is occupied",
+        )
+
+        offset = partition["offset"]
+        size = partition["bytes"]
+        require(
+            offset >= 0
+            and offset % SECTOR_SIZE == 0
+            and size > 0
+            and size % SECTOR_SIZE == 0,
+            "GPT partition offset and size must be positive sector multiples",
+        )
+        first_lba = offset // SECTOR_SIZE
+        last_lba = (offset + size) // SECTOR_SIZE - 1
+        added_spans.append((first_lba, last_lba))
+
+        entry = bytearray(entry_size)
+        entry[:16] = uuid.UUID(partition["type_guid"]).bytes_le
+        entry[16:32] = uuid.UUID(partition["guid"]).bytes_le
+        struct.pack_into(
+            "<QQQ",
+            entry,
+            32,
+            first_lba,
+            last_lba,
+            partition["attributes"],
+        )
+
+        encoded_name = partition["name"].encode("utf-16le")
+        require(
+            len(encoded_name) <= 72,
+            "GPT partition name is too long",
+        )
+        entry[56 : 56 + len(encoded_name)] = encoded_name
+        table[entry_offset:entry_end] = entry
+
+    backup_lba = layout["backup"]
+    if disk_bytes is not None:
+        require(
+            disk_bytes > 0 and disk_bytes % SECTOR_SIZE == 0,
+            "Disk size must be a positive sector multiple",
+        )
+        backup_lba = disk_bytes // SECTOR_SIZE - 1
+        require(
+            backup_lba > table_sectors + 2,
+            "Disk is too small for the expanded GPT",
+        )
+        struct.pack_into("<Q", header, 32, backup_lba)
+        last_usable_lba = backup_lba - table_sectors - 1
+        struct.pack_into("<Q", header, 48, last_usable_lba)
+
+    first_usable_lba, last_usable_lba = struct.unpack_from(
+        "<QQ", header, 40
+    )
+    for first_lba, last_lba in added_spans:
+        require(
+            first_usable_lba <= first_lba <= last_lba <= last_usable_lba,
+            "New partition is outside the GPT usable LBA range",
+        )
+
+    existing_spans = [
+        (
+            partition["offset"] // SECTOR_SIZE,
+            (partition["offset"] + partition["bytes"]) // SECTOR_SIZE - 1,
+        )
+        for partition in layout.get("parts", ())
+    ]
+    all_spans = sorted(existing_spans + added_spans)
+    require(
+        all(left[1] < right[0] for left, right in zip(all_spans, all_spans[1:])),
+        "New GPT partitions overlap existing or planned partitions",
+    )
+
+    table_crc = zlib.crc32(table)
+    struct.pack_into("<I", header, 88, table_crc)
+    _updated_header_crc(header)
+
+    backup_header = bytearray(header)
+    struct.pack_into("<QQ", backup_header, 24, backup_lba, 1)
+    backup_table_lba = backup_lba - table_sectors
+    struct.pack_into("<Q", backup_header, 72, backup_table_lba)
+    _updated_header_crc(backup_header)
+
+    return bytes(table), bytes(header), bytes(backup_header)
+
+
+# Compatibility name retained for callers that previously imported gpt().
+read_gpt_partitions = gpt

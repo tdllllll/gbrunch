@@ -51,13 +51,36 @@ def verify_sparse_recovery_extract():
 verify_sparse_recovery_extract()
 def verify_shared_disk_helpers():
  for entries in (128,248):
-  layout={'table':bytearray(entries*128),'header':bytearray(512),'backup':8192}
+  table=bytearray(entries*128)
+  table_sectors=len(table)//512
+  header=bytearray(512)
+  header[:8]=b'EFI PART'
+  struct.pack_into('<I',header,12,92)
+  struct.pack_into('<QQQQ',header,24,1,8192,2+table_sectors,8192-table_sectors-1)
+  struct.pack_into('<QIII',header,72,2,entries,128,zlib.crc32(table))
+  layout={'table':table,'header':header,'backup':8192,'parts':[]}
   part={'index':1,'type_guid':'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',
         'guid':str(uuid.uuid4()),'offset':1<<20,'bytes':1<<20,
         'attributes':0,'name':'GBRUNCH_TEST'}
   _,_,backup=m.gpt_payload(layout,[part])
   expected=8192-(entries*128//512)
   check(struct.unpack_from('<Q',backup,72)[0]==expected)
+
+  invalid=dict(part,index=entries+1)
+  try:
+   m.gpt_payload(layout,[invalid])
+  except ValueError:
+   pass
+  else:
+   raise AssertionError("Out-of-range GPT entry index was accepted")
+
+  unaligned=dict(part,offset=(1<<20)+1)
+  try:
+   m.gpt_payload(layout,[unaligned])
+  except ValueError:
+   pass
+  else:
+   raise AssertionError("Unaligned GPT partition offset was accepted")
 
  with tempfile.TemporaryDirectory(prefix='gbrunch-copy-test-') as td:
   root=pathlib.Path(td);source=root/'source.bin';target=root/'target.bin'
