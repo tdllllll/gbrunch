@@ -6,19 +6,9 @@ import hashlib
 import json
 import pathlib
 import struct
-
-from disk_layout import gpt, require
 import subprocess
 
-
-def read_exact(stream, length, description):
-    data = stream.read(length)
-    require(len(data) == length, f"Truncated {description}: expected {length} bytes")
-    return data
-
-
-def u32(data, offset):
-    return struct.unpack_from("<I", data, offset)[0]
+from disk_layout import gpt, read_exact, require, u32
 
 
 def align(value, boundary):
