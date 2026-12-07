@@ -459,14 +459,14 @@ class Writer:
 
     def __init__(self, fd, plan):
         self.fd = fd
-        self.partitions = plan["new_partitions"]
+        self.parts = plan["new_partitions"]
 
     def write(self, offset, data):
         write_end = offset + len(data)
         is_planned = any(
             partition["offset"] <= offset
             and write_end <= partition["offset"] + partition["bytes"]
-            for partition in self.partitions
+            for partition in self.parts
         )
         require(is_planned, "Write escaped planned free-space partitions")
         write_all(self.fd, data, offset)
@@ -632,89 +632,476 @@ def prepare_payloads(plan, log, assets, source_layout=None):
     return {"EFI-SYSTEM": efi_image, "GBLOG": log_image}
 
 
-def apply_plan(plan,log,assets,confirmation,fixture=False,fault=None):
- check=dict(plan);h=check.pop('plan_sha256');require(digest(check)==h,'Plan checksum mismatch')
- require(plan['fixture']==fixture,'Fixture/live mode mismatch')
- require(confirmation=='INSTALL '+h[:12],'Explicit plan confirmation does not match')
- require(not log.exists(),'Use a new log directory');log.mkdir(parents=True)
- save(log,'plan.json',plan)
- source=plan['source']['path'];target=plan['target']['path']
- require(identity(source,fixture)==plan['source'] and identity(target,fixture)==plan['target'],'Disk identity changed')
- if not fixture:unmounted(source);unmounted(target)
- sl=read_layout(source);tl=read_layout(target)
- require(sl['hash']==plan['source_gpt_sha256'] and tl['hash']==plan['target_gpt_sha256'],'GPT changed since inspection')
- validate_plan_layout(plan,sl,tl)
- require(sha_range(source,next(p['offset'] for p in sl['parts'] if p['name']=='GBRUNCH'),64*MiB)==COMPAT_HASH,'Source V7 changed')
- (log/'original-primary.bin').write_bytes(tl['mbr']+tl['header']+tl['table']);(log/'original-backup.bin').write_bytes(tl['tail']);os.sync()
- state=dict(phase='preparing boot files',gpt_committed=False,windows_partitions_untouched=True,source_readonly=True);save(log,'status.json',state)
- try:payloads=prepare_payloads(plan,log,assets,sl)
- except Exception as exc:
-  state.update(phase='failed before installation writes',error=repr(exc));save(log,'status.json',state);raise
- state=dict(phase='writing unallocated space',gpt_committed=False,windows_partitions_untouched=True,source_readonly=True);save(log,'status.json',state)
- src=os.open(source,os.O_RDONLY);dst=os.open(target,os.O_RDWR);writer=Writer(dst,plan);gpt_started=False
- try:
-  require(identity(source,fixture)==plan['source'] and identity(target,fixture)==plan['target'],'Disk identity changed before writes')
-  if not fixture:
-   fcntl.ioctl(src,0x125d,struct.pack('I',1))
-   require(struct.unpack('I',fcntl.ioctl(src,0x125e,bytes(4)))[0]==1,'Could not protect source read-only')
-  fcntl.flock(dst,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  for p in plan['new_partitions']:
-   if p['source_name']=='userdata':continue
-   print('Copying and verifying '+p['name'],flush=True)
-   local=payloads.get(p['source_name'])
-   copy_partition(src,dst,writer,source,target,p,local)
-   state['last_verified_partition']=p['name'];save(log,'status.json',state)
-   if fault=='copy':raise RuntimeError('Injected copy failure')
-  user=next(p for p in plan['new_partitions'] if p['name']=='userdata')
-  # Bounded loop device exposes only the newly allocated userdata extent.
-  loop=subprocess.check_output(['losetup','--find','--show','--offset',str(user['offset']),'--sizelimit',str(user['bytes']),target],text=True).strip()
-  try:
-   features='none,has_journal,ext_attr,dir_index,filetype,extent,casefold,sparse_super,large_file,huge_file,uninit_bg,dir_nlink,extra_isize,quota,project,verity'
-   command(log,'userdata-format','mke2fs','-F','-t','ext4','-b','4096','-I','512','-i','16384','-m','0','-O',features,'-E','encoding=utf8-12.1,lazy_itable_init=0,lazy_journal_init=0,nodiscard','-J','size='+('4' if fixture else '64'),'-M','/data',loop)
-   command(log,'userdata-fsck','e2fsck','-fn',loop)
-  finally:subprocess.run(['losetup','-d',loop],check=True)
-  require(identity(source,fixture)==plan['source'] and identity(target,fixture)==plan['target'],'Disk identity changed during copy')
-  require(read_layout(source)['hash']==plan['source_gpt_sha256'],'Source GPT changed during copy')
-  require(read_layout(target)['hash']==plan['target_gpt_sha256'],'Destination GPT changed during copy')
-  table,header,backup=gpt_payload(tl,plan['new_partitions']);state['phase']='committing GPT';save(log,'status.json',state);gpt_started=True
-  write_all(dst,table,(tl['backup']-32)*512);write_all(dst,backup,tl['backup']*512);os.fsync(dst)
-  if fault=='gpt':raise RuntimeError('Injected GPT commit failure')
-  write_all(dst,table,1024);write_all(dst,header,512);os.fsync(dst)
-  got=read_layout(target);existing={p['index']:p for p in got['parts']}
-  for p in plan['existing_partitions']:require(existing[p['index']]==p,'Existing Windows GPT entry changed')
-  state.update(phase='installed; boot registration pending',gpt_committed=True);save(log,'status.json',state)
- except Exception as exc:
-  if gpt_started:
-   write_all(dst,tl['tail'],(tl['backup']-32)*512);write_all(dst,tl['mbr']+tl['header']+tl['table'],0);os.fsync(dst)
-   require(read_layout(target)['hash']==tl['hash'],'GPT rollback verification failed')
-  state.update(phase='failed; original GPT retained/restored',error=repr(exc),gpt_committed=False);save(log,'status.json',state);raise
- finally:
-  os.close(src);os.close(dst)
-  shutil.rmtree(next(iter(payloads.values())).parent)
- # Partition reread/UEFI registration is a separate step, never a reason to undo a complete copy.
- if not fixture:
-  with open(target,'rb') as f:
-   try:fcntl.ioctl(f,0x125f)
-   except OSError as exc:state['partition_reread_warning']=repr(exc)
-  try:
-   before=subprocess.check_output(['efibootmgr','-v'],text=True);(log/'uefi-before.txt').write_text(before)
-   ep=next(p for p in plan['new_partitions'] if p['source_name']=='EFI-SYSTEM')
-   command(log,'uefi-create','efibootmgr','--create-only','--disk',target,'--part',ep['index'],'--label','GBRUNCH','--loader',r'\EFI\BOOT\BOOTX64.EFI')
-   created=subprocess.check_output(['efibootmgr','-v'],text=True)
-   order=lambda s:re.search(r'^BootOrder:\s*(.*)$',s,re.M).group(1).strip() if re.search(r'^BootOrder:',s,re.M) else None
-   ids=lambda s:set(re.findall(r'^Boot([0-9A-Fa-f]{4})[ *]',s,re.M))
-   added=ids(created)-ids(before);require(len(added)==1,'Could not identify newly created UEFI entry')
-   old_order=order(before);require(bool(old_order),'Existing Windows boot order is unavailable')
-   new_order=old_order+','+next(iter(added))
-   try:
-    command(log,'uefi-append','efibootmgr','--bootorder',new_order)
-    after=subprocess.check_output(['efibootmgr','-v'],text=True);require(order(after)==new_order,'UEFI boot order verification failed')
-   except Exception:
-    command(log,'uefi-order-restore','efibootmgr','--bootorder',old_order);raise
-   (log/'uefi-after.txt').write_text(after)
-   state['uefi_entry_created']=True
-  except Exception as exc:state['uefi_registration_error']=repr(exc);state['uefi_entry_created']=False
- state['phase']='complete';state['source_gpt_unchanged']=read_layout(source)['hash']==plan['source_gpt_sha256'];save(log,'status.json',state);return state
+def _validate_apply_request(plan, log, confirmation, fixture):
+    """Validate the reviewed plan and create a fresh, plan-bound log directory."""
+    checksum_fields = dict(plan)
+    plan_checksum = checksum_fields.pop("plan_sha256")
+    require(
+        digest(checksum_fields) == plan_checksum,
+        "Plan checksum mismatch",
+    )
+    require(plan["fixture"] == fixture, "Fixture/live mode mismatch")
+    require(
+        confirmation == "INSTALL " + plan_checksum[:12],
+        "Explicit plan confirmation does not match",
+    )
+    require(not log.exists(), "Use a new log directory")
+
+    log.mkdir(parents=True)
+    save(log, "plan.json", plan)
+    return plan["source"]["path"], plan["target"]["path"]
+
+
+def _inspect_apply_disks(plan, source_path, target_path, fixture):
+    """Recheck device identity, GPT snapshots, and the tested source payload."""
+    require(
+        identity(source_path, fixture) == plan["source"]
+        and identity(target_path, fixture) == plan["target"],
+        "Disk identity changed",
+    )
+    if not fixture:
+        unmounted(source_path)
+        unmounted(target_path)
+
+    source_layout = read_layout(source_path)
+    target_layout = read_layout(target_path)
+    require(
+        source_layout["hash"] == plan["source_gpt_sha256"]
+        and target_layout["hash"] == plan["target_gpt_sha256"],
+        "GPT changed since inspection",
+    )
+    validate_plan_layout(plan, source_layout, target_layout)
+
+    compatibility_offset = next(
+        partition["offset"]
+        for partition in source_layout["parts"]
+        if partition["name"] == "GBRUNCH"
+    )
+    require(
+        sha_range(source_path, compatibility_offset, 64 * MiB) == COMPAT_HASH,
+        "Source V7 changed",
+    )
+    return source_layout, target_layout
+
+
+def _save_original_gpt_snapshot(log, target_layout):
+    """Persist both original GPT copies before installation preparation."""
+    primary = (
+        target_layout["mbr"]
+        + target_layout["header"]
+        + target_layout["table"]
+    )
+    (log / "original-primary.bin").write_bytes(primary)
+    (log / "original-backup.bin").write_bytes(target_layout["tail"])
+    os.sync()
+
+
+def _prepare_apply_payloads(plan, log, source_layout):
+    """Prepare all target-specific boot assets before touching destination extents."""
+    state = dict(
+        phase="preparing boot files",
+        gpt_committed=False,
+        windows_partitions_untouched=True,
+        source_readonly=True,
+    )
+    save(log, "status.json", state)
+    try:
+        payloads = prepare_payloads(plan, log, pathlib.Path("/installer"), source_layout)
+    except Exception as exc:
+        state.update(
+            phase="failed before installation writes",
+            error=repr(exc),
+        )
+        save(log, "status.json", state)
+        raise
+    return payloads
+
+
+def _copy_non_userdata_partitions(
+    plan,
+    source_fd,
+    destination_fd,
+    writer,
+    source_path,
+    target_path,
+    payloads,
+    log,
+    state,
+    fault,
+):
+    """Copy each non-userdata partition and verify it before advancing status."""
+    for partition in plan["new_partitions"]:
+        if partition["source_name"] == "userdata":
+            continue
+
+        print("Copying and verifying " + partition["name"], flush=True)
+        local_payload = payloads.get(partition["source_name"])
+        copy_partition(
+            source_fd,
+            destination_fd,
+            writer,
+            source_path,
+            target_path,
+            partition,
+            local_payload,
+        )
+        state["last_verified_partition"] = partition["name"]
+        save(log, "status.json", state)
+
+        if fault == "copy":
+            raise RuntimeError("Injected copy failure")
+
+
+def _format_userdata_partition(target_path, userdata_partition, log, fixture):
+    """Format and check ext4 only through a loop device bounded to userdata."""
+    loop_device = subprocess.check_output(
+        [
+            "losetup",
+            "--find",
+            "--show",
+            "--offset",
+            str(userdata_partition["offset"]),
+            "--sizelimit",
+            str(userdata_partition["bytes"]),
+            target_path,
+        ],
+        text=True,
+    ).strip()
+
+    try:
+        features = (
+            "none,has_journal,ext_attr,dir_index,filetype,extent,casefold,"
+            "sparse_super,large_file,huge_file,uninit_bg,dir_nlink,extra_isize,"
+            "quota,project,verity"
+        )
+        journal_size = "4" if fixture else "64"
+        command(
+            log,
+            "userdata-format",
+            "mke2fs",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "4096",
+            "-I",
+            "512",
+            "-i",
+            "16384",
+            "-m",
+            "0",
+            "-O",
+            features,
+            "-E",
+            "encoding=utf8-12.1,lazy_itable_init=0,lazy_journal_init=0,nodiscard",
+            "-J",
+            "size=" + journal_size,
+            "-M",
+            "/data",
+            loop_device,
+        )
+        command(log, "userdata-fsck", "e2fsck", "-fn", loop_device)
+    finally:
+        subprocess.run(["losetup", "-d", loop_device], check=True)
+
+
+def _commit_planned_gpt(
+    plan,
+    target_layout,
+    destination_fd,
+    target_path,
+    log,
+    state,
+    transaction,
+    fault,
+):
+    """Commit backup GPT first, then primary GPT, and verify preserved entries."""
+    table, primary_header, backup_header = gpt_payload(
+        target_layout,
+        plan["new_partitions"],
+    )
+    state["phase"] = "committing GPT"
+    save(log, "status.json", state)
+    transaction["gpt_started"] = True
+
+    backup_table_offset = (target_layout["backup"] - 32) * 512
+    backup_header_offset = target_layout["backup"] * 512
+    write_all(destination_fd, table, backup_table_offset)
+    write_all(destination_fd, backup_header, backup_header_offset)
+    os.fsync(destination_fd)
+
+    if fault == "gpt":
+        raise RuntimeError("Injected GPT commit failure")
+
+    write_all(destination_fd, table, 1024)
+    write_all(destination_fd, primary_header, 512)
+    os.fsync(destination_fd)
+
+    updated_layout = read_layout(target_path)
+    entries_by_index = {
+        partition["index"]: partition
+        for partition in updated_layout["parts"]
+    }
+    for original in plan["existing_partitions"]:
+        require(
+            entries_by_index[original["index"]] == original,
+            "Existing Windows GPT entry changed",
+        )
+
+    state.update(
+        phase="installed; boot registration pending",
+        gpt_committed=True,
+    )
+    save(log, "status.json", state)
+
+
+def _restore_original_gpt(target_path, target_layout, destination_fd):
+    """Restore and read back the exact original primary and backup GPT data."""
+    backup_table_offset = (target_layout["backup"] - 32) * 512
+    write_all(destination_fd, target_layout["tail"], backup_table_offset)
+
+    original_primary = (
+        target_layout["mbr"]
+        + target_layout["header"]
+        + target_layout["table"]
+    )
+    write_all(destination_fd, original_primary, 0)
+    os.fsync(destination_fd)
+    require(
+        read_layout(target_path)["hash"] == target_layout["hash"],
+        "GPT rollback verification failed",
+    )
+
+
+def _write_and_commit_plan(
+    plan,
+    source_path,
+    target_path,
+    source_layout,
+    target_layout,
+    payloads,
+    log,
+    state,
+    fixture,
+    fault,
+):
+    """Write only planned extents, verify content, then commit GPT transactionally."""
+    state.update(
+        phase="writing unallocated space",
+        gpt_committed=False,
+        windows_partitions_untouched=True,
+        source_readonly=True,
+    )
+    save(log, "status.json", state)
+
+    source_fd = os.open(source_path, os.O_RDONLY)
+    destination_fd = os.open(target_path, os.O_RDWR)
+    writer = Writer(destination_fd, plan)
+    transaction = {"gpt_started": False}
+
+    try:
+        require(
+            identity(source_path, fixture) == plan["source"]
+            and identity(target_path, fixture) == plan["target"],
+            "Disk identity changed before writes",
+        )
+        if not fixture:
+            fcntl.ioctl(source_fd, 0x125D, struct.pack("I", 1))
+            source_readonly = struct.unpack(
+                "I",
+                fcntl.ioctl(source_fd, 0x125E, bytes(4)),
+            )[0]
+            require(source_readonly == 1, "Could not protect source read-only")
+
+        fcntl.flock(destination_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _copy_non_userdata_partitions(
+            plan,
+            source_fd,
+            destination_fd,
+            writer,
+            source_path,
+            target_path,
+            payloads,
+            log,
+            state,
+            fault,
+        )
+
+        userdata_partition = next(
+            partition
+            for partition in plan["new_partitions"]
+            if partition["name"] == "userdata"
+        )
+        _format_userdata_partition(
+            target_path,
+            userdata_partition,
+            log,
+            fixture,
+        )
+
+        require(
+            identity(source_path, fixture) == plan["source"]
+            and identity(target_path, fixture) == plan["target"],
+            "Disk identity changed during copy",
+        )
+        require(
+            read_layout(source_path)["hash"] == plan["source_gpt_sha256"],
+            "Source GPT changed during copy",
+        )
+        require(
+            read_layout(target_path)["hash"] == plan["target_gpt_sha256"],
+            "Destination GPT changed during copy",
+        )
+
+        _commit_planned_gpt(
+            plan,
+            target_layout,
+            destination_fd,
+            target_path,
+            log,
+            state,
+            transaction,
+            fault,
+        )
+    except Exception as exc:
+        if transaction["gpt_started"]:
+            _restore_original_gpt(target_path, target_layout, destination_fd)
+        state.update(
+            phase="failed; original GPT retained/restored",
+            error=repr(exc),
+            gpt_committed=False,
+        )
+        save(log, "status.json", state)
+        raise
+    finally:
+        os.close(source_fd)
+        os.close(destination_fd)
+        shutil.rmtree(next(iter(payloads.values())).parent)
+
+
+def _boot_order(output):
+    match = re.search(r"^BootOrder:\s*(.*)$", output, re.M)
+    return match.group(1).strip() if match else None
+
+
+def _boot_entry_ids(output):
+    return set(re.findall(r"^Boot([0-9A-Fa-f]{4})[ *]", output, re.M))
+
+
+def _register_uefi_entry(plan, target_path, log, state):
+    """Append the new boot entry without changing the existing Windows priority."""
+    with open(target_path, "rb") as target_stream:
+        try:
+            fcntl.ioctl(target_stream, 0x125F)
+        except OSError as exc:
+            state["partition_reread_warning"] = repr(exc)
+
+    try:
+        before = subprocess.check_output(["efibootmgr", "-v"], text=True)
+        (log / "uefi-before.txt").write_text(before)
+
+        efi_partition = next(
+            partition
+            for partition in plan["new_partitions"]
+            if partition["source_name"] == "EFI-SYSTEM"
+        )
+        command(
+            log,
+            "uefi-create",
+            "efibootmgr",
+            "--create-only",
+            "--disk",
+            target_path,
+            "--part",
+            efi_partition["index"],
+            "--label",
+            "GBRUNCH",
+            "--loader",
+            r"\EFI\BOOT\BOOTX64.EFI",
+        )
+
+        created = subprocess.check_output(["efibootmgr", "-v"], text=True)
+        added_entries = _boot_entry_ids(created) - _boot_entry_ids(before)
+        require(
+            len(added_entries) == 1,
+            "Could not identify newly created UEFI entry",
+        )
+
+        old_order = _boot_order(before)
+        require(bool(old_order), "Existing Windows boot order is unavailable")
+        new_order = old_order + "," + next(iter(added_entries))
+
+        try:
+            command(log, "uefi-append", "efibootmgr", "--bootorder", new_order)
+            after = subprocess.check_output(["efibootmgr", "-v"], text=True)
+            require(
+                _boot_order(after) == new_order,
+                "UEFI boot order verification failed",
+            )
+        except Exception:
+            command(
+                log,
+                "uefi-order-restore",
+                "efibootmgr",
+                "--bootorder",
+                old_order,
+            )
+            raise
+
+        (log / "uefi-after.txt").write_text(after)
+        state["uefi_entry_created"] = True
+    except Exception as exc:
+        state["uefi_registration_error"] = repr(exc)
+        state["uefi_entry_created"] = False
+
+
+def apply_plan(plan, log, assets, confirmation, fixture=False, fault=None):
+    """Apply a confirmed plan in explicit prepare, copy, GPT, and boot phases."""
+    source_path, target_path = _validate_apply_request(
+        plan,
+        log,
+        confirmation,
+        fixture,
+    )
+    source_layout, target_layout = _inspect_apply_disks(
+        plan,
+        source_path,
+        target_path,
+        fixture,
+    )
+    _save_original_gpt_snapshot(log, target_layout)
+
+    # Payload generation is a preparation phase: it must finish before disk writes.
+    state = dict()
+    payloads = _prepare_apply_payloads(
+        plan,
+        log,
+        source_layout,
+    )
+    _write_and_commit_plan(
+        plan,
+        source_path,
+        target_path,
+        source_layout,
+        target_layout,
+        payloads,
+        log,
+        state,
+        fixture,
+        fault,
+    )
+
+    # UEFI registration is deliberately post-commit and cannot roll back copied data.
+    if not fixture:
+        _register_uefi_entry(plan, target_path, log, state)
+
+    state["phase"] = "complete"
+    state["source_gpt_unchanged"] = (
+        read_layout(source_path)["hash"] == plan["source_gpt_sha256"]
+    )
+    save(log, "status.json", state)
+    return state
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
