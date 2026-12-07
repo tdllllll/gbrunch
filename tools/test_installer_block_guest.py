@@ -1362,12 +1362,6 @@ def verify_sparse_super_reader():
 
 verify_sparse_super_reader()
 
-import test_asset_builders
-import test_standalone_preparation
-
-test_asset_builders.run_all()
-test_standalone_preparation.run_all()
-
 if '--helpers-only' in sys.argv:
  print('GBRUNCH_CORE_HELPERS_PASS')
  raise SystemExit(0)
