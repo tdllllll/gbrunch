@@ -206,7 +206,7 @@ def build_kernel_command_line(root, manifest):
     return " ".join(normalized)
 
 
-def build_grub_template(root, command_line, enable_tested_hp=False):
+def build_grub_template(root, enable_tested_hp=False):
     """Normalize the existing GRUB menu or enable the tested HP menu after evidence checks."""
     repository = pathlib.Path(root)
     native_manifest = json.loads(
@@ -236,7 +236,6 @@ def build_grub_template(root, command_line, enable_tested_hp=False):
 
 
 def build_asset_manifest(
-    root,
     output,
     modules,
     firmware,
@@ -271,26 +270,19 @@ def build_asset_manifest(
 def build_native_assets(root=ROOT, output_root=OUTPUT_ROOT, enable_tested_hp=False):
     """Stage local assets, normalize the boot template and write one integrity manifest."""
     repository = pathlib.Path(root)
+    modules, firmware = collect_module_metadata(repository)
+    uefi_manifest = json.loads(
+        (repository / "build/native-android-gpu/uefi-manifest.json").read_text()
+    )
+    command_line = build_kernel_command_line(repository, uefi_manifest)
+    grub_template = build_grub_template(repository, enable_tested_hp)
+
     output = reset_output_directory(output_root)
     stage_base_assets(repository, output)
-
-    modules, firmware = collect_module_metadata(repository)
     stage_firmware(repository, output, firmware)
-    command_line = build_kernel_command_line(
-        repository,
-        json.loads(
-            (repository / "build/native-android-gpu/uefi-manifest.json").read_text()
-        ),
-    )
-    grub_template = build_grub_template(
-        repository,
-        command_line,
-        enable_tested_hp,
-    )
     (output / "native-grub.cfg").write_text(grub_template)
 
     manifest = build_asset_manifest(
-        repository,
         output,
         modules,
         firmware,
